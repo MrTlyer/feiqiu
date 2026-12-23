@@ -17,7 +17,7 @@ struct ChatView: View {
                     }
                     .padding()
                 }
-                .onChange(of: store.messages.count) {
+                .onChange(of: store.messages.count) { _, _ in
                     if let last = store.messages(for: contact).last {
                         proxy.scrollTo(last.id, anchor: .bottom)
                     }
