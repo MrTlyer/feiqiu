@@ -12,11 +12,46 @@ final class UDPService {
     /// Human-readable diagnostic lines for the in-app debug log.
     var onLog: ((String) -> Void)?
 
+    // Listener state is confined to `queue`. `generation` distinguishes
+    // the current listener from a cancelled predecessor whose state
+    // callbacks arrive asynchronously (previously the old listener's
+    // .cancelled log landed after the new listener was ready, and every
+    // foreground return restarted a healthy listener).
     private var listener: NWListener?
+    private var generation = 0
+    private var pendingRestart = false
+    private var connections: [ObjectIdentifier: NWConnection] = [:]
     private let queue = DispatchQueue(label: "feiqiu.udp")
 
-    func startListening(port: UInt16 = IPMSG.port) {
-        stopListening()
+    /// Start listening unless already listening. `force` restarts, but
+    /// only after the old listener reports .cancelled, so the new bind
+    /// never races the old one's teardown.
+    func startListening(port: UInt16 = IPMSG.port, force: Bool = false) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let old = self.listener {
+                guard force else { return }  // already listening; keep it
+                self.listener = nil
+                self.generation += 1
+                self.pendingRestart = true
+                old.cancel()
+                // Fallback if the cancelled callback never arrives.
+                let gen = self.generation
+                self.queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                    guard let self, self.pendingRestart,
+                          self.generation == gen, self.listener == nil else { return }
+                    self.pendingRestart = false
+                    self.startListener(port: port)
+                }
+            } else if !self.pendingRestart {
+                self.startListener(port: port)
+            }
+        }
+    }
+
+    private func startListener(port: UInt16) {
+        generation += 1
+        let gen = generation
         let params = NWParameters.udp
         params.allowLocalEndpointReuse = true
         // Bind by port only (all interfaces). The previous build used
@@ -28,37 +63,64 @@ final class UDPService {
             return
         }
         listener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            if gen != self.generation {
+                // Stale callback from a cancelled predecessor. Its only
+                // job now is to release a pending forced restart.
+                if case .cancelled = state, self.pendingRestart, self.listener == nil {
+                    self.pendingRestart = false
+                    self.startListener(port: port)
+                }
+                return
+            }
             switch state {
             case .ready:
-                self?.onLog?("监听就绪 UDP \(port)（等待入站包）")
+                self.onLog?("监听就绪 UDP \(port)（等待入站包）")
             case .failed(let error):
-                self?.onLog?("监听失败：\(error)")
+                self.onLog?("监听失败：\(error)")
+                self.listener = nil
             case .waiting(let error):
-                self?.onLog?("监听等待中：\(error)")
+                self.onLog?("监听等待中：\(error)")
             case .cancelled:
-                self?.onLog?("监听已取消")
+                self.listener = nil
             default:
                 break
             }
         }
         listener.newConnectionHandler = { [weak self] connection in
-            self?.onLog?("新入站连接：\(connection.endpoint)")
-            self?.receiveLoop(on: connection)
+            guard let self, gen == self.generation else {
+                connection.cancel()
+                return
+            }
+            self.onLog?("新入站连接：\(connection.endpoint)")
+            self.receiveLoop(on: connection)
         }
-        listener.start(queue: queue)
         self.listener = listener
         onLog?("监听启动中 UDP \(port)…")
+        listener.start(queue: queue)
     }
 
     func stopListening() {
-        listener?.cancel()
-        listener = nil
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.generation += 1
+            self.pendingRestart = false
+            self.listener?.cancel()
+            self.listener = nil
+        }
     }
 
     private func receiveLoop(on connection: NWConnection) {
+        connections[ObjectIdentifier(connection)] = connection
         connection.stateUpdateHandler = { [weak self] state in
-            if case .failed(let error) = state {
+            switch state {
+            case .failed(let error):
                 self?.onLog?("入站连接失败 \(connection.endpoint)：\(error)")
+                self?.connections.removeValue(forKey: ObjectIdentifier(connection))
+            case .cancelled:
+                self?.connections.removeValue(forKey: ObjectIdentifier(connection))
+            default:
+                break
             }
         }
         connection.start(queue: queue)
