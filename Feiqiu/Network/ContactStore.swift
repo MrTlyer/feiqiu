@@ -45,7 +45,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动，开始监听")
+        log("App 启动 v0.2.3，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -69,9 +69,11 @@ final class ContactStore: ObservableObject {
         guard started else { return }
         let suspended = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
         backgroundedAt = nil
-        let force = suspended > 20
+        let force = suspended > 60
         if force {
             log("后台挂起 \(Int(suspended)) 秒，重启监听")
+        } else if suspended > 0 {
+            log("回前台（挂起 \(Int(suspended)) 秒，不重启监听）")
         }
         udp.startListening(force: force)
         files.startListening(force: force)
