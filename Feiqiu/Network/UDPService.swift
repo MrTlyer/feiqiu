@@ -8,7 +8,11 @@ import Network
 /// in the Wi-Fi /24 with BR_ENTRY and collect ANSENTRY replies, and
 /// manually added IP/MagicDNS contacts for Tailscale.
 final class UDPService {
-    var onPacket: ((IPMSGPacket, String) -> Void)?
+    /// Third argument sends a reply back over the inbound connection,
+    /// so the source port is 2425. FeiQiu appears to ignore ANSENTRY
+    /// replies sent from an ephemeral source port (the peer never
+    /// shows the phone as online and never sends SENDMSG).
+    var onPacket: ((IPMSGPacket, String, @escaping (Data) -> Void) -> Void)?
     /// Human-readable diagnostic lines for the in-app debug log.
     var onLog: ((String) -> Void)?
 
@@ -134,7 +138,13 @@ final class UDPService {
                     }
                     if let packet = IPMSGPacket.parse(data) {
                         self.onLog?("收到包 from=\(from) cmd=0x\(String(packet.mode, radix: 16)) user=\(packet.user) bytes=\(data.count)")
-                        self.onPacket?(packet, from)
+                        self.onPacket?(packet, from) { [weak self] replyData in
+                            connection.send(content: replyData, completion: .contentProcessed { error in
+                                if let error {
+                                    self?.onLog?("入站连接回复失败 to=\(from)：\(error)")
+                                }
+                            })
+                        }
                     } else {
                         let head = data.prefix(60).map { String(format: "%02x", $0) }.joined(separator: " ")
                         self.onLog?("收到无法解析的包 from=\(from) bytes=\(data.count) hex=\(head)")
