@@ -7,6 +7,9 @@ struct Contact: Identifiable, Hashable, Codable {
     var nickname: String
     var hostName: String = ""
     var isManual: Bool = false
+    /// Resolved IPv4 for a MagicDNS hostname; incoming packets carry the
+    /// raw IP, so this maps them back to the manual (domain) contact.
+    var resolvedAddress: String? = nil
     var lastSeen: Date? = nil
 
     var isOnline: Bool {
