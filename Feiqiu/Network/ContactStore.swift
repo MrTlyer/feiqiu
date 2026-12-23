@@ -11,7 +11,7 @@ final class ContactStore: ObservableObject {
     private let udp = UDPService()
     private var started = false
 
-    private var userName: String { NSUserName() }
+    private var userName: String { "feiqiu-ios" }  // NSUserName() is macOS-only
     private var hostName: String { ProcessInfo.processInfo.hostName }
 
     func start() {
