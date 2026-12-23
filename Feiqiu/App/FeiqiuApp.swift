@@ -12,6 +12,7 @@ struct FeiqiuApp: App {
                 .onAppear { store.start() }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active { store.restartListening() }
+                    if phase == .background { store.markBackgrounded() }
                 }
         }
     }
