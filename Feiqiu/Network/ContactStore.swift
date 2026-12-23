@@ -30,8 +30,8 @@ final class ContactStore: ObservableObject {
         guard !started else { return }
         started = true
         loadPersisted()
-        udp.onPacket = { [weak self] packet, from in
-            Task { @MainActor in self?.handle(packet, from: from) }
+        udp.onPacket = { [weak self] packet, from, reply in
+            Task { @MainActor in self?.handle(packet, from: from, reply: reply) }
         }
         udp.onLog = { [weak self] line in
             Task { @MainActor in self?.log(line) }
@@ -45,11 +45,12 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.2.3，开始监听")
+        log("App 启动 v0.2.4，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
         resolveManualContacts()
+        probeManualContacts()
     }
 
     private var backgroundedAt: Date?
@@ -78,6 +79,7 @@ final class ContactStore: ObservableObject {
         udp.startListening(force: force)
         files.startListening(force: force)
         resolveManualContacts()
+        probeManualContacts()
     }
 
     func log(_ line: String) {
@@ -161,8 +163,18 @@ final class ContactStore: ObservableObject {
         persist()
     }
 
+    /// Announce ourselves (BR_ENTRY) to every manual contact so the
+    /// peer lists the phone as online; without this Windows FeiQiu
+    /// only sends BR_ENTRY/BR_EXIT probes and never SENDMSG.
+    private func probeManualContacts() {
+        for contact in contacts where contact.isManual {
+            probe(address: contact.resolvedAddress ?? contact.address)
+        }
+    }
+
     func probe(address: String) {
-        let (extra, _) = GBKCodec.encodeForSend(nickname)
+        var (extra, _) = GBKCodec.encodeForSend(nickname)
+        extra.append(0)  // nickname\0group — FeiQiu expects the separator
         let packet = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
                                  host: hostName, command: IPMSG.brEntry, extra: extra)
         udp.send(packet.serialized(), to: address)
@@ -398,7 +410,8 @@ final class ContactStore: ObservableObject {
 
     // MARK: - Incoming
 
-    private func handle(_ packet: IPMSGPacket, from rawAddress: String) {
+    private func handle(_ packet: IPMSGPacket, from rawAddress: String,
+                        reply: @escaping (Data) -> Void) {
         let address = canonicalAddress(for: rawAddress)
         if address != rawAddress {
             log("入站 IP \(rawAddress) 匹配手动联系人 \(address)")
@@ -412,10 +425,21 @@ final class ContactStore: ObservableObject {
             upsert(Contact(address: address,
                            nickname: packet.text.isEmpty ? packet.user : packet.text,
                            hostName: packet.host, lastSeen: Date()))
-            let (extra, _) = GBKCodec.encodeForSend(nickname)
-            let reply = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
-                                    host: hostName, command: IPMSG.ansEntry, extra: extra)
-            udp.send(reply.serialized(), to: rawAddress)
+            var (extra, _) = GBKCodec.encodeForSend(nickname)
+            extra.append(0)  // nickname\0group
+            let ans = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
+                                  host: hostName, command: IPMSG.ansEntry, extra: extra)
+            // Reply over the inbound connection (source port 2425);
+            // an ephemeral source port gets ignored by FeiQiu.
+            reply(ans.serialized())
+            log("已回复 ANSENTRY to=\(rawAddress)（源端口 2425）")
+        case IPMSG.brExit:
+            if let idx = contacts.firstIndex(where: { $0.address == address }) {
+                contacts[idx].lastSeen = nil
+            }
+            log("联系人下线 BR_EXIT from=\(rawAddress) user=\(packet.user)")
+        case 0:
+            log("收到 NOOPERATION 探测 from=\(rawAddress)，忽略")
         case IPMSG.ansEntry:
             if suppressedAddresses.contains(address) || suppressedAddresses.contains(rawAddress) {
                 break
@@ -455,7 +479,7 @@ final class ContactStore: ObservableObject {
                 let receipt = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
                                           host: hostName, command: IPMSG.recvMsg,
                                           extra: Data("\(packet.packetNo)".utf8))
-                udp.send(receipt.serialized(), to: rawAddress)
+                reply(receipt.serialized())  // source port 2425, like ANSENTRY
             }
         case IPMSG.recvMsg:
             if let no = UInt32(packet.text.trimmingCharacters(in: .whitespaces)),
