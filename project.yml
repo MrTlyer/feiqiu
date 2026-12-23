@@ -1,0 +1,30 @@
+name: Feiqiu
+options:
+  bundleIdPrefix: com.mrtlyer
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  Feiqiu:
+    type: application
+    platform: iOS
+    sources:
+      - Feiqiu
+    info:
+      path: Feiqiu/Info.plist
+      properties:
+        CFBundleDisplayName: 飞秋
+        UILaunchStoryboardName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        NSLocalNetworkUsageDescription: 用于在局域网和 Tailscale 网络内发现联系人并互传消息与文件
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mrtlyer.feiqiu
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
