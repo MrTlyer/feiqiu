@@ -9,35 +9,81 @@ import Network
 /// manually added IP/MagicDNS contacts for Tailscale.
 final class UDPService {
     var onPacket: ((IPMSGPacket, String) -> Void)?
+    /// Human-readable diagnostic lines for the in-app debug log.
+    var onLog: ((String) -> Void)?
 
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "feiqiu.udp")
 
     func startListening(port: UInt16 = IPMSG.port) {
+        stopListening()
         let params = NWParameters.udp
         params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = .hostPort(
-            host: .ipv4(.any),
-            port: NWEndpoint.Port(rawValue: port) ?? 2425
-        )
-        guard let listener = try? NWListener(using: params) else { return }
+        // Bind by port only (all interfaces). The previous build used
+        // requiredLocalEndpoint = ipv4(.any), which can silently fail or
+        // miss traffic arriving over the VPN/TUN interface.
+        guard let nwPort = NWEndpoint.Port(rawValue: port),
+              let listener = try? NWListener(using: params, on: nwPort) else {
+            onLog?("监听创建失败：无法绑定 UDP \(port)")
+            return
+        }
+        listener.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                self?.onLog?("监听就绪 UDP \(port)（等待入站包）")
+            case .failed(let error):
+                self?.onLog?("监听失败：\(error)")
+            case .waiting(let error):
+                self?.onLog?("监听等待中：\(error)")
+            case .cancelled:
+                self?.onLog?("监听已取消")
+            default:
+                break
+            }
+        }
         listener.newConnectionHandler = { [weak self] connection in
+            self?.onLog?("新入站连接：\(connection.endpoint)")
             self?.receiveLoop(on: connection)
         }
         listener.start(queue: queue)
         self.listener = listener
+        onLog?("监听启动中 UDP \(port)…")
+    }
+
+    func stopListening() {
+        listener?.cancel()
+        listener = nil
     }
 
     private func receiveLoop(on connection: NWConnection) {
+        connection.stateUpdateHandler = { [weak self] state in
+            if case .failed(let error) = state {
+                self?.onLog?("入站连接失败 \(connection.endpoint)：\(error)")
+            }
+        }
         connection.start(queue: queue)
         func receiveNext() {
             connection.receiveMessage { [weak self] data, _, _, error in
-                if let data, !data.isEmpty,
-                   let packet = IPMSGPacket.parse(data),
-                   case let .hostPort(host, _) = connection.endpoint {
-                    self?.onPacket?(packet, "\(host)")
+                guard let self else { return }
+                if let data, !data.isEmpty {
+                    var from = "?"
+                    if case let .hostPort(host, _) = connection.endpoint {
+                        from = "\(host)"
+                    }
+                    if let packet = IPMSGPacket.parse(data) {
+                        self.onLog?("收到包 from=\(from) cmd=0x\(String(packet.mode, radix: 16)) user=\(packet.user) bytes=\(data.count)")
+                        self.onPacket?(packet, from)
+                    } else {
+                        let head = data.prefix(60).map { String(format: "%02x", $0) }.joined(separator: " ")
+                        self.onLog?("收到无法解析的包 from=\(from) bytes=\(data.count) hex=\(head)")
+                    }
                 }
-                if error == nil { receiveNext() }
+                if let error {
+                    // UDP errors (e.g. ICMP unreachable) must not kill the
+                    // receive loop permanently; log and keep receiving.
+                    self.onLog?("接收错误 \(connection.endpoint)：\(error)，继续监听")
+                }
+                receiveNext()
             }
         }
         receiveNext()
@@ -49,24 +95,48 @@ final class UDPService {
             port: NWEndpoint.Port(rawValue: port) ?? 2425,
             using: .udp
         )
-        connection.stateUpdateHandler = { state in
+        connection.stateUpdateHandler = { [weak self] state in
             if case .ready = state {
-                connection.send(content: data, completion: .contentProcessed { _ in
+                connection.send(content: data, completion: .contentProcessed { error in
+                    if let error {
+                        self?.onLog?("发送失败 to=\(address)：\(error)")
+                    }
                     connection.cancel()
                 })
-            } else if case .failed = state {
+            } else if case .failed(let error) = state {
+                self?.onLog?("发送连接失败 to=\(address)：\(error)")
                 connection.cancel()
             }
         }
         connection.start(queue: queue)
     }
 
+    /// Resolve a hostname (MagicDNS) to IPv4, nil if already an IP/fails.
+    static func resolveIPv4(_ hostname: String) -> String? {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_DGRAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(hostname, nil, &hints, &result) == 0, let first = result else { return nil }
+        defer { freeaddrinfo(result) }
+        var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        let sin = first.pointee.ai_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+        var inAddr = sin.sin_addr
+        guard inet_ntop(AF_INET, &inAddr, &buffer, socklen_t(buffer.count)) != nil else { return nil }
+        let ip = String(cString: buffer)
+        return ip == "0.0.0.0" ? nil : ip
+    }
+
     /// Unicast BR_ENTRY probe of every host in the local Wi-Fi /24.
     func scanLocalSubnet(nickname: String, user: String, host: String) {
-        guard let localIP = Self.localWiFiIPv4() else { return }
+        guard let localIP = Self.localWiFiIPv4() else {
+            onLog?("扫描跳过：拿不到 Wi-Fi IP")
+            return
+        }
         let octets = localIP.split(separator: ".")
         guard octets.count == 4 else { return }
         let prefix = octets[0...2].joined(separator: ".")
+        onLog?("扫描局域网 \(prefix).0/24（本机 \(localIP)）")
         let (extra, _) = GBKCodec.encodeForSend(nickname)
         for last in 1...254 {
             let target = "\(prefix).\(last)"
