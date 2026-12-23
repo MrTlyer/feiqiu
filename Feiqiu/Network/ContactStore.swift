@@ -18,6 +18,10 @@ final class ContactStore: ObservableObject {
     /// must not resurrect them; an explicit incoming message or manual
     /// re-add clears the suppression. Persisted.
     private var suppressedAddresses: Set<String> = []
+    /// Per-message timers flipping "sending" to "sent (unconfirmed)"
+    /// when no RECVMSG receipt arrives in time.
+    private var receiptTimeouts: [UUID: Task<Void, Never>] = [:]
+    private static let receiptTimeoutSeconds: UInt64 = 5
 
     private var userName: String { "feiqiu-ios" }  // NSUserName() is macOS-only
     private var hostName: String { ProcessInfo.processInfo.hostName }
@@ -129,6 +133,8 @@ final class ContactStore: ObservableObject {
             files.removeOffer(messageID: message.id)
             files.cancelDownload(messageID: message.id)
             transferProgress.removeValue(forKey: message.id)
+            receiptTimeouts[message.id]?.cancel()
+            receiptTimeouts[message.id] = nil
         }
         messages.removeAll { $0.contactAddress == contact.address }
         contacts.removeAll { $0.address == contact.address }
@@ -144,16 +150,68 @@ final class ContactStore: ObservableObject {
     }
 
     func send(text: String, to contact: Contact) {
-        let (body, needsUTF8) = GBKCodec.encodeForSend(text)
+        let message = ChatMessage(contactAddress: contact.address, text: text,
+                                  isOutgoing: true, sendState: .sending)
+        messages.append(message)
+        persist()
+        transmit(messageID: message.id)
+    }
+
+    /// Re-send a message whose UDP send failed (or was never confirmed).
+    func retrySend(_ message: ChatMessage) {
+        guard message.isOutgoing, !message.isFile else { return }
+        updateMessage(message.id) {
+            $0.sendState = .sending
+            $0.delivered = false
+        }
+        persist()
+        transmit(messageID: message.id)
+    }
+
+    /// Put the message on the wire with a fresh packet number and arm
+    /// the receipt timeout. A send error marks it failed (retryable);
+    /// no RECVMSG within the timeout marks it sent-unconfirmed, since
+    /// inbound UDP receipts may be unreachable (e.g. Tailscale via Loon)
+    /// even though the peer got the message.
+    private func transmit(messageID: UUID) {
+        guard let idx = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        let message = messages[idx]
+        let (body, needsUTF8) = GBKCodec.encodeForSend(message.text)
         var command = IPMSG.sendMsg | IPMSG.sendCheckOpt
         if needsUTF8 { command |= IPMSG.utf8Opt }
         let packetNo = PacketNo.next()
         let packet = IPMSGPacket(packetNo: packetNo, user: userName, host: hostName,
                                  command: command, extra: body)
-        udp.send(packet.serialized(), to: contact.address)
-        messages.append(ChatMessage(contactAddress: contact.address, text: text,
-                                    isOutgoing: true, packetNo: packetNo))
+        messages[idx].packetNo = packetNo
         persist()
+        udp.send(packet.serialized(), to: message.contactAddress) { [weak self] errorText in
+            Task { @MainActor in
+                guard let self, let errorText else { return }
+                self.receiptTimeouts[messageID]?.cancel()
+                self.receiptTimeouts[messageID] = nil
+                self.updateMessage(messageID) {
+                    if !$0.delivered { $0.sendState = .failed }
+                }
+                self.log("消息发送失败 to=\(message.contactAddress)：\(errorText)")
+                self.persist()
+            }
+        }
+        scheduleReceiptTimeout(messageID: messageID)
+    }
+
+    private func scheduleReceiptTimeout(messageID: UUID) {
+        receiptTimeouts[messageID]?.cancel()
+        receiptTimeouts[messageID] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.receiptTimeoutSeconds * 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.receiptTimeouts[messageID] = nil
+            guard let idx = self.messages.firstIndex(where: { $0.id == messageID }),
+                  self.messages[idx].sendState == .sending,
+                  !self.messages[idx].delivered else { return }
+            self.messages[idx].sendState = .sentUnconfirmed
+            self.log("消息 \(Self.receiptTimeoutSeconds) 秒未收到送达确认，标记为已发送（未确认）")
+            self.persist()
+        }
     }
 
     func messages(for contact: Contact) -> [ChatMessage] {
@@ -384,6 +442,10 @@ final class ContactStore: ObservableObject {
             if let no = UInt32(packet.text.trimmingCharacters(in: .whitespaces)),
                let idx = messages.firstIndex(where: { $0.packetNo == no }) {
                 messages[idx].delivered = true
+                messages[idx].sendState = .delivered
+                receiptTimeouts[messages[idx].id]?.cancel()
+                receiptTimeouts[messages[idx].id] = nil
+                log("收到送达确认 packet=\(no)")
             }
         case IPMSG.releaseFiles:
             if let no = UInt32(packet.text.trimmingCharacters(in: .whitespaces), radix: 16)
@@ -439,6 +501,13 @@ final class ContactStore: ObservableObject {
                 var message = message
                 if message.fileState == .receiving { message.fileState = .pending }
                 if message.fileState == .sending { message.fileState = .offered }
+                // A text message still "sending" at relaunch will never
+                // get its receipt; legacy messages have no state at all.
+                // Both read as sent-unconfirmed, not eternally sending.
+                if message.isOutgoing, !message.isFile, !message.delivered,
+                   message.sendState == nil || message.sendState == .sending {
+                    message.sendState = .sentUnconfirmed
+                }
                 return message
             }
         }
