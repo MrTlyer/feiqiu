@@ -74,8 +74,40 @@ final class FileTransferService {
 
     // MARK: - TCP listener (serve pulls)
 
-    func startListening(port: UInt16 = IPMSG.port) {
-        listener?.cancel()
+    // Same lifecycle rules as UDPService: state confined to `queue`,
+    // generation-tagged callbacks, no restart while healthy, and a
+    // forced restart waits for the old listener's .cancelled before
+    // binding again (binding immediately raced teardown and produced
+    // POSIX 48 Address already in use on alternate foreground returns).
+    private var generation = 0
+    private var pendingRestart = false
+    private var bindRetries = 0
+
+    func startListening(port: UInt16 = IPMSG.port, force: Bool = false) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let old = self.listener {
+                guard force else { return }
+                self.listener = nil
+                self.generation += 1
+                self.pendingRestart = true
+                old.cancel()
+                let gen = self.generation
+                self.queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                    guard let self, self.pendingRestart,
+                          self.generation == gen, self.listener == nil else { return }
+                    self.pendingRestart = false
+                    self.startListener(port: port)
+                }
+            } else if !self.pendingRestart {
+                self.startListener(port: port)
+            }
+        }
+    }
+
+    private func startListener(port: UInt16) {
+        generation += 1
+        let gen = generation
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         guard let nwPort = NWEndpoint.Port(rawValue: port),
@@ -84,20 +116,46 @@ final class FileTransferService {
             return
         }
         listener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            if gen != self.generation {
+                if case .cancelled = state, self.pendingRestart, self.listener == nil {
+                    self.pendingRestart = false
+                    self.startListener(port: port)
+                }
+                return
+            }
             switch state {
             case .ready:
-                self?.onLog?("文件 TCP 监听就绪 \(port)（等待对方拉取）")
+                self.bindRetries = 0
+                self.onLog?("文件 TCP 监听就绪 \(port)（等待对方拉取）")
             case .failed(let error):
-                self?.onLog?("文件 TCP 监听失败：\(error)")
+                self.listener = nil
+                // A just-cancelled predecessor can hold the port briefly.
+                if self.bindRetries < 3 {
+                    self.bindRetries += 1
+                    self.onLog?("文件 TCP 监听失败：\(error)，稍后重试")
+                    self.queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                        guard let self, self.listener == nil else { return }
+                        self.startListener(port: port)
+                    }
+                } else {
+                    self.onLog?("文件 TCP 监听失败：\(error)")
+                }
+            case .cancelled:
+                self.listener = nil
             default:
                 break
             }
         }
         listener.newConnectionHandler = { [weak self] connection in
-            self?.handlePullRequest(connection)
+            guard let self, gen == self.generation else {
+                connection.cancel()
+                return
+            }
+            self.handlePullRequest(connection)
         }
-        listener.start(queue: queue)
         self.listener = listener
+        listener.start(queue: queue)
     }
 
     private func handlePullRequest(_ connection: NWConnection) {
