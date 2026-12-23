@@ -5,7 +5,7 @@ import Foundation
 /// Receiving decodes by the UTF8OPT flag, otherwise GB18030.
 enum GBKCodec {
     static let gb18030: String.Encoding = {
-        let cf = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        let cf = CFStringEncoding(0x0632)  // kCFStringEncodingGB_18030_2000
         return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cf))
     }()
 
