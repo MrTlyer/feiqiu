@@ -30,6 +30,18 @@ enum FileState: String, Codable {
     case cancelled
 }
 
+/// Outgoing text-message lifecycle. RECVMSG receipts arrive as inbound
+/// UDP, which may never reach the phone (e.g. Loon Tailscale inbound
+/// passthrough is TCP-only), so "sending" must time out into
+/// `sentUnconfirmed` instead of spinning forever even though the peer
+/// already received the message. Raw values are persisted, keep stable.
+enum MessageSendState: String, Codable {
+    case sending          // packet handed to UDP, awaiting RECVMSG
+    case sentUnconfirmed  // sent, but no receipt within the timeout
+    case delivered        // RECVMSG received
+    case failed           // UDP send itself errored; user can retry
+}
+
 struct ChatMessage: Identifiable, Hashable, Codable {
     var id = UUID()
     var contactAddress: String
@@ -37,8 +49,17 @@ struct ChatMessage: Identifiable, Hashable, Codable {
     var isOutgoing: Bool
     var date = Date()
     var delivered: Bool = false
+    /// Nil on messages persisted before send states existed.
+    var sendState: MessageSendState? = nil
     /// IPMSG packet number, for matching RECVMSG receipts.
     var packetNo: UInt32? = nil
+
+    /// State for display. Legacy messages (no sendState) that were never
+    /// confirmed read as sent-unconfirmed, not eternally "sending".
+    var effectiveSendState: MessageSendState {
+        if delivered { return .delivered }
+        return sendState ?? .sentUnconfirmed
+    }
 
     // MARK: File attachment (nil for plain text messages)
     var fileName: String? = nil
