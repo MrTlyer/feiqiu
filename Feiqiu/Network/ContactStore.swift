@@ -45,7 +45,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.2.4，开始监听")
+        log("App 启动 v0.2.5，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -173,8 +173,7 @@ final class ContactStore: ObservableObject {
     }
 
     func probe(address: String) {
-        var (extra, _) = GBKCodec.encodeForSend(nickname)
-        extra.append(0)  // nickname\0group — FeiQiu expects the separator
+        let extra = IPMSGPacket.presenceExtra(nickname: nickname)
         let packet = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
                                  host: hostName, command: IPMSG.brEntry, extra: extra)
         udp.send(packet.serialized(), to: address)
@@ -410,6 +409,19 @@ final class ContactStore: ObservableObject {
 
     // MARK: - Incoming
 
+    /// ANSENTRY over the inbound connection (source port 2425); an
+    /// ephemeral source port gets ignored by FeiQiu. Logs the full
+    /// packet hex so the exact bytes can be checked against a capture.
+    private func replyAnsEntry(to rawAddress: String, reply: (Data) -> Void) {
+        let ans = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
+                              host: hostName, command: IPMSG.ansEntry,
+                              extra: IPMSGPacket.presenceExtra(nickname: nickname))
+        let data = ans.serialized()
+        reply(data)
+        let hex = data.map { String(format: "%02x", $0) }.joined(separator: " ")
+        log("已回复 ANSENTRY to=\(rawAddress)（源端口 2425，\(data.count) 字节）hex=\(hex)")
+    }
+
     private func handle(_ packet: IPMSGPacket, from rawAddress: String,
                         reply: @escaping (Data) -> Void) {
         let address = canonicalAddress(for: rawAddress)
@@ -425,21 +437,21 @@ final class ContactStore: ObservableObject {
             upsert(Contact(address: address,
                            nickname: packet.text.isEmpty ? packet.user : packet.text,
                            hostName: packet.host, lastSeen: Date()))
-            var (extra, _) = GBKCodec.encodeForSend(nickname)
-            extra.append(0)  // nickname\0group
-            let ans = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
-                                  host: hostName, command: IPMSG.ansEntry, extra: extra)
-            // Reply over the inbound connection (source port 2425);
-            // an ephemeral source port gets ignored by FeiQiu.
-            reply(ans.serialized())
-            log("已回复 ANSENTRY to=\(rawAddress)（源端口 2425）")
+            replyAnsEntry(to: rawAddress, reply: reply)
         case IPMSG.brExit:
             if let idx = contacts.firstIndex(where: { $0.address == address }) {
                 contacts[idx].lastSeen = nil
             }
             log("联系人下线 BR_EXIT from=\(rawAddress) user=\(packet.user)")
         case 0:
-            log("收到 NOOPERATION 探测 from=\(rawAddress)，忽略")
+            // FeiQiu's online-diagnosis sends NOOPERATION + BR_ENTRY and
+            // waits for a reaction; answer NOOPERATION with ANSENTRY too,
+            // in case the diagnosis only counts a reply to its probe.
+            if suppressedAddresses.contains(address) || suppressedAddresses.contains(rawAddress) {
+                break
+            }
+            log("收到 NOOPERATION 探测 from=\(rawAddress)，回复 ANSENTRY")
+            replyAnsEntry(to: rawAddress, reply: reply)
         case IPMSG.ansEntry:
             if suppressedAddresses.contains(address) || suppressedAddresses.contains(rawAddress) {
                 break

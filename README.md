@@ -51,3 +51,18 @@
 
 文字消息已实测可发；TS 场景入站接收待调试日志验证（怀疑 Loon
 UDP 入站不透传）。文件收发与左滑删除为 0.2.0 新增，待实测。
+
+## TS 场景 Windows 飞秋不认手机在线：排查（2026-12-24）
+
+已确认：Loon 1035 起 UDP 入站透传生效，Windows 的包能进手机，
+App 也回复了 ANSENTRY（源端口 2425），但 Windows 诊断仍判失败。
+0.2.5 修了 ANSENTRY/BR_ENTRY 的 extra 格式（`昵称\0分组\0`，
+此前缺结尾空字节），并对诊断的 NOOPERATION 探测也回 ANSENTRY。
+
+若仍不认在线，怀疑回复的**源 IP** 不是手机的 Tailscale IP：
+经 Loon TUN 出站时源地址可能被改写成 TUN/局域网地址，Windows
+按源 IP 匹配联系人就会忽略。App 侧无法控制出站源 IP。验证方法：
+在 Windows 上用 Wireshark 抓 UDP 2425，看 ANSENTRY 包的源 IP:端口
+是否为手机的 TS IP:2425；调试日志里「新入站连接」的本地端点和
+ANSENTRY 全包 hex 可对照。若源 IP 不对，是 Loon UDP 透传的源地址
+翻译问题，需反馈 Loon 开发者。

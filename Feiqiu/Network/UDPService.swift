@@ -96,7 +96,7 @@ final class UDPService {
                 connection.cancel()
                 return
             }
-            self.onLog?("新入站连接：\(connection.endpoint)")
+            self.onLog?("新入站连接：\(connection.endpoint) 本地端点：\(String(describing: connection.currentPath?.localEndpoint))")
             self.receiveLoop(on: connection)
         }
         self.listener = listener
@@ -222,7 +222,7 @@ final class UDPService {
         guard octets.count == 4 else { return }
         let prefix = octets[0...2].joined(separator: ".")
         onLog?("扫描局域网 \(prefix).0/24（本机 \(localIP)）")
-        let (extra, _) = GBKCodec.encodeForSend(nickname)
+        let extra = IPMSGPacket.presenceExtra(nickname: nickname)
         for last in 1...254 {
             let target = "\(prefix).\(last)"
             if target == localIP { continue }

@@ -136,6 +136,19 @@ struct IPMSGPacket {
         return (extra, false)
     }
 
+    /// Extra field for presence packets (BR_ENTRY / ANSENTRY):
+    /// `nickname\0group\0` — GBK, BOTH NULs required. Standard IPMSG
+    /// parsers match `(.*?)\0(.*?)\0`; a missing trailing NUL after an
+    /// empty group (`nickname\0`) can make FeiQiu drop the packet and
+    /// never list the sender as online.
+    static func presenceExtra(nickname: String, group: String = "") -> Data {
+        var extra = GBKCodec.encodeForSend(nickname).data
+        extra.append(0)
+        extra.append(GBKCodec.encodeForSend(group).data)
+        extra.append(0)
+        return extra
+    }
+
     static func parse(_ data: Data) -> IPMSGPacket? {
         // Split on the first five ':' bytes; extra may contain ':'.
         var parts: [Data] = []

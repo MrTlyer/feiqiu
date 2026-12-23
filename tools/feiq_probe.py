@@ -45,6 +45,15 @@ def next_no():
     return _packet_no
 
 
+def presence_extra(name, group=""):
+    """BR_ENTRY/ANSENTRY extra: nickname\\0group\\0 (GBK, both NULs).
+
+    Parsers match (.*?)\\0(.*?)\\0; a missing trailing NUL after an
+    empty group can make FeiQiu drop the packet entirely.
+    """
+    return name.encode("gbk", "replace") + b"\x00" + group.encode("gbk", "replace") + b"\x00"
+
+
 def build(command, extra=b"", user="feiq-probe", host="probe"):
     if isinstance(extra, str):
         extra = extra.encode("gbk", "replace")
@@ -97,7 +106,7 @@ def cmd_discover(args, targets):
     s.settimeout(0.3)
     for ip in targets:
         # Individual entry: plain BR_ENTRY sent unicast, no broadcast.
-        s.sendto(build(BR_ENTRY, args.name), (ip, 2425))
+        s.sendto(build(BR_ENTRY, presence_extra(args.name)), (ip, 2425))
     found, deadline = {}, time.time() + args.wait
     while time.time() < deadline:
         try:
@@ -154,8 +163,8 @@ def cmd_listen(args):
                 continue
             print(f"{addr[0]} mode=0x{p['mode']:02x} user={p['user']} "
                   f"host={p['host']} text={p['text']!r}")
-            if p["mode"] == BR_ENTRY:
-                s.sendto(build(ANSENTRY, args.name), addr)
+            if p["mode"] in (BR_ENTRY, 0):  # FeiQiu diagnosis probes with NOOPERATION too
+                s.sendto(build(ANSENTRY, presence_extra(args.name)), addr)
             elif p["mode"] == SENDMSG and (p["command"] & SENDCHECKOPT):
                 s.sendto(build(RECVMSG, p["packet_no"]), addr)
     except KeyboardInterrupt:
