@@ -4,6 +4,7 @@ import Foundation
 final class ContactStore: ObservableObject {
     @Published var contacts: [Contact] = []
     @Published var messages: [ChatMessage] = []
+    @Published var debugLog: [String] = []
     @Published var nickname: String = UserDefaults.standard.string(forKey: "nickname") ?? "iPhone" {
         didSet { UserDefaults.standard.set(nickname, forKey: "nickname") }
     }
@@ -21,7 +22,62 @@ final class ContactStore: ObservableObject {
         udp.onPacket = { [weak self] packet, from in
             Task { @MainActor in self?.handle(packet, from: from) }
         }
+        udp.onLog = { [weak self] line in
+            Task { @MainActor in self?.log(line) }
+        }
+        log("App 启动，开始监听")
         udp.startListening()
+        resolveManualContacts()
+    }
+
+    /// iOS may kill the UDP listener while suspended; restart on foreground.
+    func restartListening() {
+        guard started else { return }
+        log("回到前台，重启监听")
+        udp.startListening()
+        resolveManualContacts()
+    }
+
+    func log(_ line: String) {
+        let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+        debugLog.append("[\(time)] \(line)")
+        if debugLog.count > 300 { debugLog.removeFirst(debugLog.count - 300) }
+    }
+
+    func clearLog() { debugLog.removeAll() }
+
+    /// Map an incoming raw IP back to a manual contact added by domain.
+    private func canonicalAddress(for incoming: String) -> String {
+        if contacts.contains(where: { $0.address == incoming }) { return incoming }
+        if let match = contacts.first(where: { $0.resolvedAddress == incoming }) {
+            return match.address
+        }
+        return incoming
+    }
+
+    private func resolveManualContacts() {
+        for contact in contacts where contact.isManual {
+            resolve(contact.address)
+        }
+    }
+
+    private func resolve(_ address: String) {
+        // Skip plain IPv4 addresses.
+        if address.split(separator: ".").count == 4,
+           address.allSatisfy({ $0.isNumber || $0 == "." }) { return }
+        Task.detached { [weak self] in
+            let ip = UDPService.resolveIPv4(address)
+            await MainActor.run {
+                guard let self else { return }
+                if let ip, let idx = self.contacts.firstIndex(where: { $0.address == address }) {
+                    self.contacts[idx].resolvedAddress = ip
+                    self.log("域名解析 \(address) -> \(ip)")
+                    self.persist()
+                } else {
+                    self.log("域名解析失败 \(address)")
+                }
+            }
+        }
     }
 
     func scan() {
@@ -35,6 +91,7 @@ final class ContactStore: ObservableObject {
                        nickname: nickname.isEmpty ? trimmed : nickname,
                        isManual: true))
         probe(address: trimmed)
+        resolve(trimmed)
         persist()
     }
 
@@ -64,7 +121,11 @@ final class ContactStore: ObservableObject {
 
     // MARK: - Incoming
 
-    private func handle(_ packet: IPMSGPacket, from address: String) {
+    private func handle(_ packet: IPMSGPacket, from rawAddress: String) {
+        let address = canonicalAddress(for: rawAddress)
+        if address != rawAddress {
+            log("入站 IP \(rawAddress) 匹配手动联系人 \(address)")
+        }
         switch packet.mode {
         case IPMSG.brEntry:
             upsert(Contact(address: address,
@@ -73,13 +134,15 @@ final class ContactStore: ObservableObject {
             let (extra, _) = GBKCodec.encodeForSend(nickname)
             let reply = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
                                     host: hostName, command: IPMSG.ansEntry, extra: extra)
-            udp.send(reply.serialized(), to: address)
+            udp.send(reply.serialized(), to: rawAddress)
         case IPMSG.ansEntry:
             upsert(Contact(address: address,
                            nickname: packet.text.isEmpty ? packet.user : packet.text,
                            hostName: packet.host, lastSeen: Date()))
         case IPMSG.sendMsg:
-            upsert(Contact(address: address, nickname: packet.user,
+            log("收到消息 from=\(rawAddress) user=\(packet.user)：\(packet.text)")
+            upsert(Contact(address: address,
+                           nickname: contacts.contains(where: { $0.address == address }) ? "" : packet.user,
                            hostName: packet.host, lastSeen: Date()))
             messages.append(ChatMessage(contactAddress: address, text: packet.text,
                                         isOutgoing: false, delivered: true))
@@ -87,7 +150,7 @@ final class ContactStore: ObservableObject {
                 let receipt = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
                                           host: hostName, command: IPMSG.recvMsg,
                                           extra: Data("\(packet.packetNo)".utf8))
-                udp.send(receipt.serialized(), to: address)
+                udp.send(receipt.serialized(), to: rawAddress)
             }
         case IPMSG.recvMsg:
             if let no = UInt32(packet.text.trimmingCharacters(in: .whitespaces)),
