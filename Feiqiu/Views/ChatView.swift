@@ -74,9 +74,16 @@ struct MessageBubble: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
                 if message.isOutgoing && !message.isFile {
-                    Text(message.delivered ? "已送达" : "发送中")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Text(sendStateText)
+                            .font(.caption2)
+                            .foregroundStyle(message.effectiveSendState == .failed
+                                             ? Color.red : Color.secondary)
+                        if message.effectiveSendState == .failed {
+                            Button("重发") { store.retrySend(message) }
+                                .font(.caption2)
+                        }
+                    }
                 }
             }
             if !message.isOutgoing { Spacer() }
@@ -136,6 +143,15 @@ struct MessageBubble: View {
         .padding(10)
         .background(message.isOutgoing ? Color.blue.opacity(0.15) : Color.gray.opacity(0.15))
         .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var sendStateText: String {
+        switch message.effectiveSendState {
+        case .sending: return "发送中"
+        case .sentUnconfirmed: return "已发送（未确认）"
+        case .delivered: return "已送达"
+        case .failed: return "发送失败"
+        }
     }
 
     private var sizeText: String {
