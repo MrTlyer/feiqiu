@@ -18,6 +18,18 @@ struct Contact: Identifiable, Hashable, Codable {
     }
 }
 
+/// Lifecycle of a file message. Raw values are persisted, keep stable.
+enum FileState: String, Codable {
+    case offered      // outgoing: announced, waiting for peer to pull
+    case sending      // outgoing: peer is pulling over TCP
+    case sent         // outgoing: pull finished
+    case pending      // incoming: announced, not downloaded yet
+    case receiving    // incoming: TCP pull in progress
+    case received     // incoming: saved locally
+    case failed
+    case cancelled
+}
+
 struct ChatMessage: Identifiable, Hashable, Codable {
     var id = UUID()
     var contactAddress: String
@@ -27,4 +39,25 @@ struct ChatMessage: Identifiable, Hashable, Codable {
     var delivered: Bool = false
     /// IPMSG packet number, for matching RECVMSG receipts.
     var packetNo: UInt32? = nil
+
+    // MARK: File attachment (nil for plain text messages)
+    var fileName: String? = nil
+    var fileSize: Int64? = nil
+    var fileState: FileState? = nil
+    /// Path relative to Documents (outgoing copy or received file).
+    var localRelativePath: String? = nil
+    /// Incoming pull coordinates: sender packet number + file ID within it.
+    var attachPacketNo: UInt32? = nil
+    var attachFileID: UInt32? = nil
+    /// Raw sender IP for the TCP pull (contactAddress may be a domain).
+    var senderAddress: String? = nil
+
+    var isFile: Bool { fileName != nil }
+
+    var localURL: URL? {
+        guard let localRelativePath else { return nil }
+        return FileManager.default
+            .urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(localRelativePath)
+    }
 }

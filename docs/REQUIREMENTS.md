@@ -86,3 +86,20 @@
 单播 BR_ENTRY 能否收到 ANSENTRY、GBK 中文消息显示与 RECVMSG 确认、
 飞秋发来的中文解码是否乱码。探针通过后再按此协议写满 iOS 端；
 文件拉取（TCP GETFILEDATA）探针待消息三步通了再加。
+
+## 2026-12-23 追加：左滑删除与文件收发（0.2.0）
+
+- 联系人行左滑删除：手动与扫描发现的联系人都可删；删除同时清聊天
+  记录，已接收文件保留在 Documents/Received。被删地址记入抑制名单
+  并持久化，子网扫描/ANSENTRY 不再带回；对方主动发消息或手动重新
+  添加时恢复。
+- 文件发送/接收按 IPMSG 拉取模型实现：SENDMSG + FILEATTACHOPT
+  （附件信息 `fileID:文件名:大小:修改时间:属性:`，hex 字段，GBK
+  文件名，GBK 外字符走 UTF8OPT），接收方 TCP 2425 发 GETFILEDATA
+  （`packetID:fileID:offset`，hex）拉取原始字节；RELEASEFILES 撤销
+  待发。支持文件选择器、进度、取消、失败重试、接收后分享；待发
+  文件复制到 Documents/Outgoing，App 重开后仍可被拉取。文件夹
+  附件暂不支持，收到时记录日志并忽略。
+- 网络条件：收文件依赖 UDP 通知入站（TS 下 Loon UDP 入站问题同
+  文字消息）；发文件依赖 TCP 2425 入站，TS + Loon 场景需
+  `peer-passthrough-ports` 放行 2425（TCP 透传）。

@@ -8,19 +8,32 @@ struct ContactsView: View {
 
     var body: some View {
         NavigationStack {
-            List(store.contacts) { contact in
-                NavigationLink(value: contact) {
-                    HStack {
-                        Circle()
-                            .fill(contact.isOnline ? Color.green : Color.gray)
-                            .frame(width: 10, height: 10)
-                        VStack(alignment: .leading) {
-                            Text(contact.nickname)
-                            Text(contact.address)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+            List {
+                ForEach(store.contacts) { contact in
+                    NavigationLink(value: contact) {
+                        HStack {
+                            Circle()
+                                .fill(contact.isOnline ? Color.green : Color.gray)
+                                .frame(width: 10, height: 10)
+                            VStack(alignment: .leading) {
+                                Text(contact.nickname)
+                                Text(contact.address)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            store.deleteContact(contact)
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                    }
+                }
+                .onDelete { offsets in
+                    let targets = offsets.map { store.contacts[$0] }
+                    for target in targets { store.deleteContact(target) }
                 }
             }
             .navigationTitle("飞秋")
@@ -103,7 +116,7 @@ struct SettingsView: View {
                     TextField("昵称", text: $store.nickname)
                 }
                 Section {
-                    Text("App 在后台时收不到新消息，打开 App 后接收。这是无服务器方案的固有边界。")
+                    Text("App 在后台时收不到新消息，打开 App 后接收。这是无服务器方案的固有边界。左滑联系人可删除（聊天记录一并删除，已接收的文件保留在「文件」App 里）；删除后扫描不会再带回，对方发消息或手动重新添加则恢复。文件是拉取模型：发送后保持 App 前台等对方接收；Tailscale 场景下发文件还需 Loon 的 peer-passthrough-ports 放行 TCP 2425。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

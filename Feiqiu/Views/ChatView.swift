@@ -1,9 +1,11 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ChatView: View {
     @EnvironmentObject private var store: ContactStore
     let contact: Contact
     @State private var draft = ""
+    @State private var showingFilePicker = false
 
     var body: some View {
         VStack {
@@ -24,6 +26,11 @@ struct ChatView: View {
                 }
             }
             HStack {
+                Button {
+                    showingFilePicker = true
+                } label: {
+                    Image(systemName: "paperclip")
+                }
                 TextField("输入消息", text: $draft, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
@@ -39,28 +46,114 @@ struct ChatView: View {
         }
         .navigationTitle(contact.nickname)
         .navigationBarTitleDisplayMode(.inline)
+        .fileImporter(isPresented: $showingFilePicker,
+                      allowedContentTypes: [.item],
+                      allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                store.sendFile(url: url, to: contact)
+            }
+        }
     }
 }
 
 struct MessageBubble: View {
+    @EnvironmentObject private var store: ContactStore
     let message: ChatMessage
 
     var body: some View {
         HStack {
             if message.isOutgoing { Spacer() }
             VStack(alignment: message.isOutgoing ? .trailing : .leading, spacing: 2) {
-                Text(message.text)
-                    .padding(10)
-                    .background(message.isOutgoing ? Color.blue : Color.gray.opacity(0.2))
-                    .foregroundStyle(message.isOutgoing ? Color.white : Color.primary)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                if message.isOutgoing {
+                if message.isFile {
+                    fileContent
+                } else {
+                    Text(message.text)
+                        .padding(10)
+                        .background(message.isOutgoing ? Color.blue : Color.gray.opacity(0.2))
+                        .foregroundStyle(message.isOutgoing ? Color.white : Color.primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                if message.isOutgoing && !message.isFile {
                     Text(message.delivered ? "已送达" : "发送中")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
             if !message.isOutgoing { Spacer() }
+        }
+    }
+
+    @ViewBuilder
+    private var fileContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.fill")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(message.fileName ?? "文件")
+                        .font(.subheadline)
+                        .lineLimit(2)
+                    Text(sizeText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let fraction = store.transferProgress[message.id],
+               message.fileState == .sending || message.fileState == .receiving {
+                ProgressView(value: fraction)
+                Text("\(Int(fraction * 100))%")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 12) {
+                Text(stateText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if !message.isOutgoing,
+                   message.fileState == .pending || message.fileState == .failed
+                    || message.fileState == .cancelled {
+                    Button("接收") { store.receiveFile(message) }
+                        .font(.caption)
+                }
+                if message.fileState == .receiving || message.fileState == .sending
+                    || (message.isOutgoing && message.fileState == .offered) {
+                    Button(message.isOutgoing && message.fileState == .offered ? "撤销" : "取消") {
+                        store.cancelTransfer(message)
+                    }
+                    .font(.caption)
+                }
+                if let url = message.localURL,
+                   message.fileState == .received || message.fileState == .sent
+                    || message.fileState == .offered,
+                   FileManager.default.fileExists(atPath: url.path) {
+                    ShareLink(item: url) {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                            .font(.caption)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(message.isOutgoing ? Color.blue.opacity(0.15) : Color.gray.opacity(0.15))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var sizeText: String {
+        guard let size = message.fileSize else { return "" }
+        return ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+    }
+
+    private var stateText: String {
+        switch message.fileState {
+        case .offered: return message.delivered ? "等待对方接收" : "已通知，等待对方接收"
+        case .sending: return "发送中"
+        case .sent: return "已发送"
+        case .pending: return "待接收"
+        case .receiving: return "接收中"
+        case .received: return "已接收（「文件」App 的 Received 文件夹）"
+        case .failed: return "传输失败"
+        case .cancelled: return "已取消"
+        case nil: return ""
         }
     }
 }

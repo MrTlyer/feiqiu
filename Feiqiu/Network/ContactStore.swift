@@ -5,12 +5,19 @@ final class ContactStore: ObservableObject {
     @Published var contacts: [Contact] = []
     @Published var messages: [ChatMessage] = []
     @Published var debugLog: [String] = []
+    /// Live file-transfer fraction (0...1) by message ID; not persisted.
+    @Published var transferProgress: [UUID: Double] = [:]
     @Published var nickname: String = UserDefaults.standard.string(forKey: "nickname") ?? "iPhone" {
         didSet { UserDefaults.standard.set(nickname, forKey: "nickname") }
     }
 
     private let udp = UDPService()
+    private let files = FileTransferService()
     private var started = false
+    /// Addresses the user swipe-deleted. Discovery (BR_ENTRY/ANSENTRY)
+    /// must not resurrect them; an explicit incoming message or manual
+    /// re-add clears the suppression. Persisted.
+    private var suppressedAddresses: Set<String> = []
 
     private var userName: String { "feiqiu-ios" }  // NSUserName() is macOS-only
     private var hostName: String { ProcessInfo.processInfo.hostName }
@@ -25,16 +32,28 @@ final class ContactStore: ObservableObject {
         udp.onLog = { [weak self] line in
             Task { @MainActor in self?.log(line) }
         }
+        files.onLog = { [weak self] line in
+            Task { @MainActor in self?.log(line) }
+        }
+        files.onServeProgress = { [weak self] messageID, fraction, finished, errorText in
+            Task { @MainActor in
+                self?.serveProgress(messageID: messageID, fraction: fraction,
+                                     finished: finished, errorText: errorText)
+            }
+        }
         log("App 启动，开始监听")
         udp.startListening()
+        files.startListening()
+        restoreOffers()
         resolveManualContacts()
     }
 
-    /// iOS may kill the UDP listener while suspended; restart on foreground.
+    /// iOS may kill the listeners while suspended; restart on foreground.
     func restartListening() {
         guard started else { return }
         log("回到前台，重启监听")
         udp.startListening()
+        files.startListening()
         resolveManualContacts()
     }
 
@@ -87,11 +106,33 @@ final class ContactStore: ObservableObject {
     func addManualContact(address: String, nickname: String) {
         let trimmed = address.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
+        suppressedAddresses.remove(trimmed)
         upsert(Contact(address: trimmed,
                        nickname: nickname.isEmpty ? trimmed : nickname,
                        isManual: true))
         probe(address: trimmed)
         resolve(trimmed)
+        persist()
+    }
+
+    /// Swipe-delete a contact (manual or discovered). Its chat history is
+    /// removed with it; already-downloaded files stay in Documents/Received
+    /// (visible in the Files app). The address is suppressed so subnet
+    /// scans do not immediately bring it back; if that peer sends a
+    /// message, or the user re-adds it manually, it returns.
+    func deleteContact(_ contact: Contact) {
+        suppressedAddresses.insert(contact.address)
+        if let resolved = contact.resolvedAddress {
+            suppressedAddresses.insert(resolved)
+        }
+        for message in messages where message.contactAddress == contact.address {
+            files.removeOffer(messageID: message.id)
+            files.cancelDownload(messageID: message.id)
+            transferProgress.removeValue(forKey: message.id)
+        }
+        messages.removeAll { $0.contactAddress == contact.address }
+        contacts.removeAll { $0.address == contact.address }
+        log("已删除联系人 \(contact.nickname)（\(contact.address)）及聊天记录")
         persist()
     }
 
@@ -119,6 +160,165 @@ final class ContactStore: ObservableObject {
         messages.filter { $0.contactAddress == contact.address }
     }
 
+    // MARK: - File sending
+
+    private static var documentsURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    /// Copy the picked file into Documents/Outgoing (so the offer survives
+    /// the picker and app restarts), register it for TCP pull, then
+    /// announce it with a SENDMSG + FILEATTACHOPT packet.
+    func sendFile(url pickedURL: URL, to contact: Contact) {
+        let scoped = pickedURL.startAccessingSecurityScopedResource()
+        defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
+
+        let fileName = pickedURL.lastPathComponent
+        let outgoingDir = Self.documentsURL.appendingPathComponent("Outgoing", isDirectory: true)
+        try? FileManager.default.createDirectory(at: outgoingDir, withIntermediateDirectories: true)
+        let storedName = "\(UUID().uuidString)-\(fileName)"
+        let storedURL = outgoingDir.appendingPathComponent(storedName)
+        do {
+            try FileManager.default.copyItem(at: pickedURL, to: storedURL)
+        } catch {
+            log("文件复制失败 \(fileName)：\(error)")
+            return
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: storedURL.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = UInt32((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? Date().timeIntervalSince1970)
+
+        let packetNo = PacketNo.next()
+        let attachment = FileAttachment(fileID: 0, fileName: fileName, fileSize: size,
+                                        modifyTime: mtime, fileAttr: IPMSG.fileRegular)
+        let (extra, needsUTF8) = IPMSGPacket.fileAttachExtra(text: "", attachment: attachment)
+        var command = IPMSG.sendMsg | IPMSG.sendCheckOpt | IPMSG.fileAttachOpt
+        if needsUTF8 { command |= IPMSG.utf8Opt }
+        let packet = IPMSGPacket(packetNo: packetNo, user: userName, host: hostName,
+                                 command: command, extra: extra)
+
+        let message = ChatMessage(
+            contactAddress: contact.address, text: "", isOutgoing: true,
+            packetNo: packetNo, fileName: fileName, fileSize: size,
+            fileState: .offered, localRelativePath: "Outgoing/\(storedName)",
+            attachPacketNo: packetNo, attachFileID: 0
+        )
+        messages.append(message)
+        files.registerOffer(.init(messageID: message.id, packetNo: packetNo,
+                                  fileID: 0, fileURL: storedURL, fileSize: size))
+        udp.send(packet.serialized(), to: contact.address)
+        log("已发送文件通知 \(fileName)（\(size) 字节）to=\(contact.address)，等待对方拉取（需 App 前台、TCP 2425 入站可达）")
+        persist()
+    }
+
+    /// Re-register offers for outgoing files not yet pulled, so a peer can
+    /// still download after this app was relaunched.
+    private func restoreOffers() {
+        for message in messages where message.isOutgoing
+            && (message.fileState == .offered || message.fileState == .sending) {
+            guard let packetNo = message.attachPacketNo,
+                  let fileID = message.attachFileID,
+                  let url = message.localURL,
+                  FileManager.default.fileExists(atPath: url.path)
+            else { continue }
+            files.registerOffer(.init(messageID: message.id, packetNo: packetNo,
+                                      fileID: fileID, fileURL: url,
+                                      fileSize: message.fileSize ?? 0))
+        }
+    }
+
+    private func serveProgress(messageID: UUID, fraction: Double,
+                               finished: Bool, errorText: String?) {
+        guard let idx = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        transferProgress[messageID] = fraction
+        if finished {
+            messages[idx].fileState = errorText == nil ? .sent : .failed
+            if errorText == nil {
+                transferProgress.removeValue(forKey: messageID)
+            }
+            persist()
+        } else {
+            messages[idx].fileState = .sending
+        }
+    }
+
+    // MARK: - File receiving
+
+    func receiveFile(_ message: ChatMessage) {
+        guard let packetNo = message.attachPacketNo,
+              let fileID = message.attachFileID,
+              let fileName = message.fileName else { return }
+        let host = message.senderAddress ?? message.contactAddress
+        let receivedDir = Self.documentsURL.appendingPathComponent("Received", isDirectory: true)
+        try? FileManager.default.createDirectory(at: receivedDir, withIntermediateDirectories: true)
+        let destName = Self.uniqueFileName(fileName, in: receivedDir)
+        let destURL = receivedDir.appendingPathComponent(destName)
+
+        updateMessage(message.id) { $0.fileState = .receiving }
+        transferProgress[message.id] = 0
+        log("开始接收文件 \(fileName) from=\(host)")
+        files.download(host: host, packetNo: packetNo, fileID: fileID,
+                       user: userName, hostName: hostName,
+                       to: destURL, expectedSize: message.fileSize ?? 0,
+                       messageID: message.id,
+                       progress: { [weak self] fraction in
+                           Task { @MainActor in
+                               self?.transferProgress[message.id] = fraction
+                           }
+                       },
+                       completion: { [weak self] errorText in
+                           Task { @MainActor in
+                               guard let self else { return }
+                               if let errorText {
+                                   self.log("文件接收失败 \(fileName)：\(errorText)")
+                                   self.updateMessage(message.id) {
+                                       $0.fileState = errorText == "已取消" ? .cancelled : .failed
+                                   }
+                                   try? FileManager.default.removeItem(at: destURL)
+                               } else {
+                                   self.log("文件接收完成 \(fileName) -> Received/\(destName)")
+                                   self.updateMessage(message.id) {
+                                       $0.fileState = .received
+                                       $0.localRelativePath = "Received/\(destName)"
+                                   }
+                               }
+                               self.transferProgress.removeValue(forKey: message.id)
+                               self.persist()
+                           }
+                       })
+    }
+
+    func cancelTransfer(_ message: ChatMessage) {
+        if message.isOutgoing {
+            files.removeOffer(messageID: message.id)
+            updateMessage(message.id) { $0.fileState = .cancelled }
+        } else {
+            files.cancelDownload(messageID: message.id)
+        }
+        transferProgress.removeValue(forKey: message.id)
+        persist()
+    }
+
+    private func updateMessage(_ id: UUID, _ mutate: (inout ChatMessage) -> Void) {
+        guard let idx = messages.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&messages[idx])
+    }
+
+    private static func uniqueFileName(_ name: String, in directory: URL) -> String {
+        let safe = name
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+        var candidate = safe.isEmpty ? "file" : safe
+        var counter = 1
+        while FileManager.default.fileExists(atPath: directory.appendingPathComponent(candidate).path) {
+            let base = (safe as NSString).deletingPathExtension
+            let ext = (safe as NSString).pathExtension
+            candidate = ext.isEmpty ? "\(base) (\(counter))" : "\(base) (\(counter)).\(ext)"
+            counter += 1
+        }
+        return candidate
+    }
+
     // MARK: - Incoming
 
     private func handle(_ packet: IPMSGPacket, from rawAddress: String) {
@@ -128,6 +328,10 @@ final class ContactStore: ObservableObject {
         }
         switch packet.mode {
         case IPMSG.brEntry:
+            if suppressedAddresses.contains(address) || suppressedAddresses.contains(rawAddress) {
+                log("忽略已删除联系人的发现包 from=\(rawAddress)")
+                break
+            }
             upsert(Contact(address: address,
                            nickname: packet.text.isEmpty ? packet.user : packet.text,
                            hostName: packet.host, lastSeen: Date()))
@@ -136,16 +340,40 @@ final class ContactStore: ObservableObject {
                                     host: hostName, command: IPMSG.ansEntry, extra: extra)
             udp.send(reply.serialized(), to: rawAddress)
         case IPMSG.ansEntry:
+            if suppressedAddresses.contains(address) || suppressedAddresses.contains(rawAddress) {
+                break
+            }
             upsert(Contact(address: address,
                            nickname: packet.text.isEmpty ? packet.user : packet.text,
                            hostName: packet.host, lastSeen: Date()))
         case IPMSG.sendMsg:
-            log("收到消息 from=\(rawAddress) user=\(packet.user)：\(packet.text)")
+            // An explicit message resurrects a swipe-deleted contact.
+            suppressedAddresses.remove(address)
+            suppressedAddresses.remove(rawAddress)
             upsert(Contact(address: address,
                            nickname: contacts.contains(where: { $0.address == address }) ? "" : packet.user,
                            hostName: packet.host, lastSeen: Date()))
-            messages.append(ChatMessage(contactAddress: address, text: packet.text,
-                                        isOutgoing: false, delivered: true))
+            let attachments = packet.attachments
+            if !packet.text.isEmpty || attachments.isEmpty {
+                log("收到消息 from=\(rawAddress) user=\(packet.user)：\(packet.text)")
+                messages.append(ChatMessage(contactAddress: address, text: packet.text,
+                                            isOutgoing: false, delivered: true))
+            }
+            for attachment in attachments {
+                if attachment.isDirectory {
+                    log("收到文件夹附件 \(attachment.fileName)，暂不支持文件夹传输，已忽略")
+                    continue
+                }
+                log("收到文件通知 \(attachment.fileName)（\(attachment.fileSize) 字节）from=\(rawAddress)，点「接收」拉取")
+                messages.append(ChatMessage(
+                    contactAddress: address, text: "", isOutgoing: false,
+                    delivered: true, fileName: attachment.fileName,
+                    fileSize: attachment.fileSize, fileState: .pending,
+                    attachPacketNo: packet.packetNo,
+                    attachFileID: attachment.fileID,
+                    senderAddress: rawAddress
+                ))
+            }
             if packet.command & IPMSG.sendCheckOpt != 0 {
                 let receipt = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
                                           host: hostName, command: IPMSG.recvMsg,
@@ -157,6 +385,12 @@ final class ContactStore: ObservableObject {
                let idx = messages.firstIndex(where: { $0.packetNo == no }) {
                 messages[idx].delivered = true
             }
+        case IPMSG.releaseFiles:
+            if let no = UInt32(packet.text.trimmingCharacters(in: .whitespaces), radix: 16)
+                ?? UInt32(packet.text.trimmingCharacters(in: .whitespaces)) {
+                files.removeOffers(packetNo: no)
+                log("对方放弃接收文件 packet=\(no)，已撤销待发")
+            }
         default:
             break
         }
@@ -164,6 +398,9 @@ final class ContactStore: ObservableObject {
     }
 
     private func upsert(_ contact: Contact) {
+        if !contact.isManual && suppressedAddresses.contains(contact.address) {
+            return
+        }
         if let idx = contacts.firstIndex(where: { $0.address == contact.address }) {
             var existing = contacts[idx]
             if !contact.nickname.isEmpty { existing.nickname = contact.nickname }
@@ -187,6 +424,7 @@ final class ContactStore: ObservableObject {
         if let data = try? JSONEncoder().encode(messages) {
             UserDefaults.standard.set(data, forKey: "messages")
         }
+        UserDefaults.standard.set(Array(suppressedAddresses), forKey: "suppressedAddresses")
     }
 
     private func loadPersisted() {
@@ -196,7 +434,16 @@ final class ContactStore: ObservableObject {
         }
         if let data = UserDefaults.standard.data(forKey: "messages"),
            let saved = try? JSONDecoder().decode([ChatMessage].self, from: data) {
-            messages = saved
+            // Transfers interrupted by termination revert to a retryable state.
+            messages = saved.map { message in
+                var message = message
+                if message.fileState == .receiving { message.fileState = .pending }
+                if message.fileState == .sending { message.fileState = .offered }
+                return message
+            }
+        }
+        if let saved = UserDefaults.standard.stringArray(forKey: "suppressedAddresses") {
+            suppressedAddresses = Set(saved)
         }
     }
 }
