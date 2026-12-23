@@ -4,6 +4,7 @@ struct ContactsView: View {
     @EnvironmentObject private var store: ContactStore
     @State private var showingAdd = false
     @State private var showingSettings = false
+    @State private var showingDebugLog = false
 
     var body: some View {
         NavigationStack {
@@ -27,9 +28,12 @@ struct ContactsView: View {
                 ChatView(contact: contact)
             }
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
                     Button { showingSettings = true } label: {
                         Image(systemName: "gearshape")
+                    }
+                    Button { showingDebugLog = true } label: {
+                        Image(systemName: "ladybug")
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -52,6 +56,7 @@ struct ContactsView: View {
             }
             .sheet(isPresented: $showingAdd) { AddContactView() }
             .sheet(isPresented: $showingSettings) { SettingsView() }
+            .sheet(isPresented: $showingDebugLog) { DebugLogView() }
         }
     }
 }
@@ -105,6 +110,47 @@ struct SettingsView: View {
             }
             .navigationTitle("设置")
             .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+struct DebugLogView: View {
+    @EnvironmentObject private var store: ContactStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(store.debugLog.enumerated()), id: \.offset) { index, line in
+                            Text(line)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .id(index)
+                        }
+                        if store.debugLog.isEmpty {
+                            Text("暂无日志。让对方发一条消息，看这里有没有「收到包」。没有 = 包没到手机（查 Loon 入站/网络）；有但聊天页没显示 = App 解析或联系人匹配问题。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+                }
+                .onChange(of: store.debugLog.count) { _, count in
+                    if count > 0 { proxy.scrollTo(count - 1, anchor: .bottom) }
+                }
+            }
+            .navigationTitle("调试日志")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("清空") { store.clearLog() }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
