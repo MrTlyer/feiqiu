@@ -89,23 +89,36 @@ final class UDPService {
         receiveNext()
     }
 
-    func send(_ data: Data, to address: String, port: UInt16 = IPMSG.port) {
+    /// Send one UDP datagram. `completion` fires exactly once with nil on
+    /// success (handed to the network; UDP gives no delivery guarantee)
+    /// or an error string when the send itself failed.
+    func send(_ data: Data, to address: String, port: UInt16 = IPMSG.port,
+              completion: ((String?) -> Void)? = nil) {
         let connection = NWConnection(
             host: NWEndpoint.Host(address),
             port: NWEndpoint.Port(rawValue: port) ?? 2425,
             using: .udp
         )
+        var finished = false
+        func finish(_ errorText: String?) {
+            guard !finished else { return }
+            finished = true
+            completion?(errorText)
+            connection.cancel()
+        }
         connection.stateUpdateHandler = { [weak self] state in
             if case .ready = state {
                 connection.send(content: data, completion: .contentProcessed { error in
                     if let error {
                         self?.onLog?("发送失败 to=\(address)：\(error)")
+                        finish("\(error)")
+                    } else {
+                        finish(nil)
                     }
-                    connection.cancel()
                 })
             } else if case .failed(let error) = state {
                 self?.onLog?("发送连接失败 to=\(address)：\(error)")
-                connection.cancel()
+                finish("\(error)")
             }
         }
         connection.start(queue: queue)
