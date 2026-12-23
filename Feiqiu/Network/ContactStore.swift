@@ -52,12 +52,29 @@ final class ContactStore: ObservableObject {
         resolveManualContacts()
     }
 
-    /// iOS may kill the listeners while suspended; restart on foreground.
+    private var backgroundedAt: Date?
+
+    func markBackgrounded() {
+        backgroundedAt = Date()
+    }
+
+    /// Returning to the foreground must not restart healthy listeners:
+    /// the old code restarted unconditionally on every .active (which
+    /// also fires right after launch), and the predecessor's async
+    /// .cancelled callback then landed after the new listener was
+    /// ready. Only a long suspension — where iOS may have killed the
+    /// listeners silently — forces a restart, sequenced inside each
+    /// service after the old listener's teardown.
     func restartListening() {
         guard started else { return }
-        log("回到前台，重启监听")
-        udp.startListening()
-        files.startListening()
+        let suspended = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
+        backgroundedAt = nil
+        let force = suspended > 20
+        if force {
+            log("后台挂起 \(Int(suspended)) 秒，重启监听")
+        }
+        udp.startListening(force: force)
+        files.startListening(force: force)
         resolveManualContacts()
     }
 
