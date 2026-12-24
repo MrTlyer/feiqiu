@@ -356,9 +356,23 @@ final class FileTransferService {
 
         var received: Int64 = 0
         var finished = false
+        var lastProgressLog: Int64 = 0
+        onLog?("文件下载连接中 to=\(host):\(IPMSG.port) packet=\(packetNo) fileID=\(fileID) 期望=\(expectedSize) 字节")
+        // Connect timeout: NWConnection can sit in .waiting forever
+        // (e.g. route/local-network issue) with no error callback.
+        self.queue.asyncAfter(deadline: .now() + 15) {
+            if !finished && received == 0 {
+                finish("连接/首字节超时（15 秒无数据，received=0）")
+            }
+        }
         func finish(_ errorText: String?) {
             guard !finished else { return }
             finished = true
+            if let errorText {
+                self.onLog?("文件下载失败 to=\(host) received=\(received)/\(expectedSize)：\(errorText)")
+            } else {
+                self.onLog?("文件下载完成 to=\(host) received=\(received)/\(expectedSize) 字节")
+            }
             try? handle.close()
             connection.cancel()
             finishDownload(messageID)
@@ -377,6 +391,16 @@ final class FileTransferService {
                         return
                     }
                     received += Int64(data.count)
+                    if received - lastProgressLog >= 1024 * 1024 {
+                        lastProgressLog = received
+                        self.onLog?("文件下载进度 received=\(received)/\(expectedSize)")
+                    }
+                    let snapshot = received
+                    self.queue.asyncAfter(deadline: .now() + 30) {
+                        if !finished && received == snapshot && received < expectedSize {
+                            finish("接收停滞超时（30 秒无新数据，received=\(received)/\(expectedSize)）")
+                        }
+                    }
                     if expectedSize > 0 {
                         progress(min(1, Double(received) / Double(expectedSize)))
                     }
@@ -404,7 +428,12 @@ final class FileTransferService {
         connection.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
+            case .waiting(let error):
+                self.onLog?("文件下载等待连接 to=\(host)：\(error)")
+            case .preparing:
+                self.onLog?("文件下载准备连接 to=\(host)")
             case .ready:
+                self.onLog?("文件下载 TCP 已连接 to=\(host):\(IPMSG.port)")
                 let extra = String(format: "%x:%x:%x:", packetNo, fileID, 0)
                 let request = IPMSGPacket(
                     packetNo: PacketNo.next(), user: user, host: hostName,
