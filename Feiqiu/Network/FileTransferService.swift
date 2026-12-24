@@ -158,6 +158,56 @@ final class FileTransferService {
         listener.start(queue: queue)
     }
 
+    // MARK: - Ephemeral pull listener (file-notify source port)
+
+    /// FeiQiu TCP-connects to the source port of the file-notify UDP
+    /// packet, so each outgoing file also gets a temporary TCP listener
+    /// on that exact local port (inside Loon's 49152-65535 passthrough
+    /// range). Closed after the pull finishes or on timeout.
+    private var pullListeners: [UInt16: NWListener] = [:]
+
+    func startPullListener(port: UInt16, timeoutSeconds: Double) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if self.pullListeners[port] != nil {
+                self.onLog?("同端口 TCP 监听已存在 port=\(port)")
+                return
+            }
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            guard let nwPort = NWEndpoint.Port(rawValue: port),
+                  let listener = try? NWListener(using: params, on: nwPort) else {
+                self.onLog?("同端口 TCP 监听创建失败 port=\(port)")
+                return
+            }
+            listener.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .ready:
+                    self?.onLog?("同端口 TCP 监听就绪 port=\(port)（等待对方拉取）")
+                case .failed(let error):
+                    self?.onLog?("同端口 TCP 监听失败 port=\(port)：\(error)")
+                    self?.pullListeners.removeValue(forKey: port)
+                case .cancelled:
+                    self?.pullListeners.removeValue(forKey: port)
+                default:
+                    break
+                }
+            }
+            listener.newConnectionHandler = { [weak self] connection in
+                guard let self else { connection.cancel(); return }
+                self.onLog?("同端口 TCP 入站连接 port=\(port)")
+                self.handlePullRequest(connection)
+            }
+            self.pullListeners[port] = listener
+            listener.start(queue: self.queue)
+            self.queue.asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
+                guard let self, let listener = self.pullListeners.removeValue(forKey: port) else { return }
+                listener.cancel()
+                self.onLog?("同端口 TCP 监听超时关闭 port=\(port)")
+            }
+        }
+    }
+
     private func handlePullRequest(_ connection: NWConnection) {
         var from = "?"
         if case let .hostPort(host, _) = connection.endpoint {
