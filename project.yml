@@ -18,14 +18,16 @@ targets:
           UIApplicationSupportsMultipleScenes: false
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        NSBonjourServices:
+          - _feiqiu._udp
         NSLocalNetworkUsageDescription: 用于在局域网和 Tailscale 网络内发现联系人并互传消息与文件
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mrtlyer.feiqiu
-        MARKETING_VERSION: "0.3.3"
-        CURRENT_PROJECT_VERSION: "16"
+        MARKETING_VERSION: "0.3.4"
+        CURRENT_PROJECT_VERSION: "17"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

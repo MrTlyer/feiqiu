@@ -76,7 +76,8 @@ final class UDPService {
         fd = sock
         generation += 1
         let gen = generation
-        onLog?("监听就绪 UDP \(port)（BSD socket，等待入站包）")
+        onLog?("监听就绪 UDP \(port)（BSD socket INADDR_ANY，等待入站包）本机Wi-Fi=\(Self.localWiFiIPv4() ?? "无")")
+        Self.primeLocalNetworkPermission()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.receiveLoop(sock: sock, generation: gen)
         }
@@ -159,11 +160,26 @@ final class UDPService {
             prepareLocalPort?(self.listenPort)
             if self.sendRaw(data, to: dest, via: self.fd) {
                 completion?(nil)
-            } else {
-                let e = String(cString: strerror(errno))
-                self.onLog?("发送失败 to=\(address)：\(e)")
-                completion?(e)
+                return
             }
+            let firstErrno = errno
+            // EHOSTUNREACH on LAN usually means the socket was opened while
+            // a VPN/TUN route was active (stale route) or local-network
+            // permission was not yet granted. Reopen the socket (fresh
+            // route lookup) and retry once.
+            if firstErrno == EHOSTUNREACH || firstErrno == EACCES || firstErrno == ENETUNREACH {
+                self.onLog?("发送失败 to=\(address)：\(String(cString: strerror(firstErrno)))，重建 socket 重试")
+                Self.primeLocalNetworkPermission()
+                self.closeSocketLocked()
+                self.openSocketLocked(port: self.listenPort)
+                if self.fd >= 0, self.sendRaw(data, to: dest, via: self.fd) {
+                    completion?(nil)
+                    return
+                }
+            }
+            let e = String(cString: strerror(errno))
+            self.onLog?("发送失败 to=\(address)：\(e)（若为 No route to host，请确认 iOS 设置→飞秋→本地网络已打开）")
+            completion?(e)
         }
     }
 
@@ -175,6 +191,26 @@ final class UDPService {
                            completion: ((String?) -> Void)? = nil) {
         onLog?("文件通知经监听 socket 发送（源端口 \(bindPort)）")
         send(data, to: address, port: port, completion: completion)
+    }
+
+    private static var primerBrowser: NWBrowser?
+    /// Raw BSD sockets do not trigger the iOS local-network permission
+    /// prompt and fail with EHOSTUNREACH when permission is missing.
+    /// A short Bonjour browse via Network framework triggers the prompt.
+    static func primeLocalNetworkPermission() {
+        DispatchQueue.main.async {
+            guard primerBrowser == nil else { return }
+            let browser = NWBrowser(for: .bonjour(type: "_feiqiu._udp", domain: nil), using: .udp)
+            primerBrowser = browser
+            browser.stateUpdateHandler = { state in
+                if case .failed = state { browser.cancel(); primerBrowser = nil }
+            }
+            browser.start(queue: .main)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                browser.cancel()
+                primerBrowser = nil
+            }
+        }
     }
 
     /// Resolve a hostname (MagicDNS) to IPv4, nil if already an IP/fails.
