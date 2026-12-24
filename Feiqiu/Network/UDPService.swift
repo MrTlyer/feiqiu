@@ -97,7 +97,11 @@ final class UDPService {
                 return
             }
             self.onLog?("新入站连接：\(connection.endpoint) 本地端点：\(String(describing: connection.currentPath?.localEndpoint))")
-            self.receiveLoop(on: connection, start: false)
+            // Inbound connections from NWListener arrive unstarted;
+            // receiveMessage never delivers until start() is called.
+            // (start: false is only for the send path, where the
+            // connection is already running.)
+            self.receiveLoop(on: connection, start: true)
         }
         self.listener = listener
         onLog?("监听启动中 UDP \(port)…")
@@ -159,11 +163,11 @@ final class UDPService {
                         self.onLog?("收到无法解析的包 from=\(from) bytes=\(data.count) hex=\(head)")
                     }
                 }
-                if isComplete {
-                    stopped = true
-                    self.connections.removeValue(forKey: ObjectIdentifier(connection))
-                    return
-                }
+                // NOTE: for UDP, receiveMessage sets isComplete on
+                // every datagram (each one is a complete message).
+                // Treating it as end-of-stream killed the loop after
+                // the first packet; only cancellation/failure stops it.
+                _ = isComplete
                 if let error {
                     if case .posix(let code) = error, code == .ECANCELED {
                         // Connection was cancelled (keep-alive expiry);
