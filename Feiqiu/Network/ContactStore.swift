@@ -45,7 +45,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.3.4，开始监听")
+        log("App 启动 v0.3.5，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -294,13 +294,47 @@ final class ContactStore: ObservableObject {
         messages.append(message)
         files.registerOffer(.init(messageID: message.id, packetNo: packetNo,
                                   fileID: 0, fileURL: storedURL, fileSize: size))
-        // FeiQiu TCP-pulls from the notify's source port; send via a
-        // BSD socket bound to 2425 so the pull lands on the permanent
-        // TCP 2425 listener (NWConnection binding was ignored by TUN,
-        // and the ephemeral-port listener failed NAT remapping).
-        udp.sendFromBoundPort(packet.serialized(), to: contact.address,
-                              keepAliveSeconds: 180)
-        log("已发送文件通知 \(fileName)（\(size) 字节）to=\(contact.address)，等待对方拉取（需 App 前台、TCP 2425 入站可达）")
+        // Ensure the TCP pull listener is up before announcing.
+        files.startListening()
+        let target = contact.resolvedAddress ?? contact.address
+        let notifyData = packet.serialized()
+        let messageID = message.id
+        // First-send-no-reaction fix: Windows FeiQiu ignores a file
+        // notify from a peer it does not currently list as online, and
+        // the very first UDP datagram to a cold peer can also be lost
+        // (ARP/route warm-up). Previously the notify only worked after
+        // the peer had sent us something (which created that state).
+        // Warm up with BR_ENTRY presence first, then send the notify,
+        // and repeat the same packet once if no RECVMSG receipt came
+        // back (same packetNo, so the peer dedupes a double delivery).
+        log("文件发送预热：先发 BR_ENTRY to=\(target)，再发文件通知 \(fileName)")
+        probe(address: target)
+        let sendNotify: (String) -> Void = { [weak self] label in
+            guard let self else { return }
+            self.udp.sendFromBoundPort(notifyData, to: target,
+                                       keepAliveSeconds: 180) { errorText in
+                Task { @MainActor in
+                    if let errorText {
+                        self.log("文件通知发送失败（\(label)）\(fileName) to=\(target)：\(errorText)")
+                    } else {
+                        self.log("文件通知已发出（\(label)）\(fileName)（\(size) 字节）to=\(target) packet=\(packetNo)，等待对方拉取")
+                    }
+                }
+            }
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            sendNotify("首次")
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self,
+                  let idx = self.messages.firstIndex(where: { $0.id == messageID }),
+                  !self.messages[idx].delivered,
+                  self.messages[idx].fileState == .offered else { return }
+            self.log("文件通知 1.5 秒未收到送达确认，重发一次 \(fileName)")
+            self.probe(address: target)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            sendNotify("重发")
+        }
         persist()
     }
 
