@@ -355,12 +355,12 @@ final class FileTransferService {
             guard let self else { return }
             switch state {
             case .ready:
-                let extra = String(format: "%x:%x:%x", packetNo, fileID, 0)
+                let extra = String(format: "%x:%x:%x:", packetNo, fileID, 0)
                 let request = IPMSGPacket(
                     packetNo: PacketNo.next(), user: user, host: hostName,
                     command: IPMSG.getFileData, extra: Data(extra.utf8)
                 )
-                self.onLog?("发送 GETFILEDATA to=\(host) packet=\(packetNo) fileID=\(fileID)")
+                self.onLog?("发送 GETFILEDATA to=\(host) packet=\(packetNo) fileID=\(fileID) extra=\(extra)")
                 connection.send(content: request.serialized(),
                                 completion: .contentProcessed { error in
                     if let error {
