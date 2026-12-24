@@ -45,7 +45,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.2.5，开始监听")
+        log("App 启动 v0.2.6，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -500,7 +500,9 @@ final class ContactStore: ObservableObject {
                 messages[idx].sendState = .delivered
                 receiptTimeouts[messages[idx].id]?.cancel()
                 receiptTimeouts[messages[idx].id] = nil
-                log("收到送达确认 packet=\(no)")
+                log("收到送达确认 packet=\(no)，标记已送达")
+            } else {
+                log("收到送达确认但未匹配到消息 extra=\(packet.text) from=\(rawAddress)")
             }
         case IPMSG.releaseFiles:
             if let no = UInt32(packet.text.trimmingCharacters(in: .whitespaces), radix: 16)

@@ -97,7 +97,7 @@ final class UDPService {
                 return
             }
             self.onLog?("新入站连接：\(connection.endpoint) 本地端点：\(String(describing: connection.currentPath?.localEndpoint))")
-            self.receiveLoop(on: connection)
+            self.receiveLoop(on: connection, start: false)
         }
         self.listener = listener
         onLog?("监听启动中 UDP \(port)…")
@@ -114,7 +114,7 @@ final class UDPService {
         }
     }
 
-    private func receiveLoop(on connection: NWConnection) {
+    private func receiveLoop(on connection: NWConnection, start: Bool = true) {
         connections[ObjectIdentifier(connection)] = connection
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
@@ -127,7 +127,7 @@ final class UDPService {
                 break
             }
         }
-        connection.start(queue: queue)
+        if start { connection.start(queue: queue) }
         func receiveNext() {
             connection.receiveMessage { [weak self] data, _, _, error in
                 guard let self else { return }
@@ -176,7 +176,19 @@ final class UDPService {
             guard !finished else { return }
             finished = true
             completion?(errorText)
-            connection.cancel()
+            if errorText != nil {
+                connection.cancel()
+            } else {
+                // Keep the connection alive to receive the RECVMSG
+                // receipt: FeiQiu replies to the SENDMSG source
+                // endpoint (ephemeral port), not to port 2425, so
+                // cancelling right after send loses the receipt and
+                // the message stays "sent, unconfirmed" forever.
+                self.receiveLoop(on: connection, start: false)
+                self.queue.asyncAfter(deadline: .now() + 15) {
+                    connection.cancel()
+                }
+            }
         }
         connection.stateUpdateHandler = { [weak self] state in
             if case .ready = state {
