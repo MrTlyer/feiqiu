@@ -22,6 +22,7 @@ final class ContactStore: ObservableObject {
     /// when no RECVMSG receipt arrives in time.
     private var receiptTimeouts: [UUID: Task<Void, Never>] = [:]
     private static let receiptTimeoutSeconds: UInt64 = 5
+    private var presenceTimer: Task<Void, Never>?
 
     private var userName: String { "feiqiu-ios" }  // NSUserName() is macOS-only
     private var hostName: String { ProcessInfo.processInfo.hostName }
@@ -45,12 +46,13 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.3.6，开始监听")
+        log("App 启动 v0.3.7，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
         resolveManualContacts()
-        probeManualContacts()
+        announceOnline()
+        startPresenceTimer()
     }
 
     private var backgroundedAt: Date?
@@ -79,7 +81,7 @@ final class ContactStore: ObservableObject {
         udp.startListening(force: force)
         files.startListening(force: force)
         resolveManualContacts()
-        probeManualContacts()
+        announceOnline()
     }
 
     func log(_ line: String) {
@@ -163,12 +165,28 @@ final class ContactStore: ObservableObject {
         persist()
     }
 
-    /// Announce ourselves (BR_ENTRY) to every manual contact so the
-    /// peer lists the phone as online; without this Windows FeiQiu
-    /// only sends BR_ENTRY/BR_EXIT probes and never SENDMSG.
-    private func probeManualContacts() {
-        for contact in contacts where contact.isManual {
+    /// Announce ourselves (BR_ENTRY) to every contact so peers list
+    /// the phone as online; without this Windows FeiQiu does not
+    /// know the phone is online and ignores its messages/files
+    /// until Windows sends something first ("activation").
+    private func announceOnline() {
+        guard !contacts.isEmpty else { return }
+        for contact in contacts {
             probe(address: contact.resolvedAddress ?? contact.address)
+        }
+        log("上线宣告 BR_ENTRY -> \(contacts.count) 个联系人")
+    }
+
+    /// Re-announce every 30 seconds while foregrounded so peers'
+    /// online state for the phone never expires.
+    private func startPresenceTimer() {
+        presenceTimer?.cancel()
+        presenceTimer = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.announceOnline()
+            }
         }
     }
 

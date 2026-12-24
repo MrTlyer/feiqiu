@@ -362,7 +362,7 @@ final class FileTransferService {
         // (e.g. route/local-network issue) with no error callback.
         self.queue.asyncAfter(deadline: .now() + 15) {
             if !finished && received == 0 {
-                finish("连接/首字节超时（15 秒无数据，received=0）")
+                finish("连接/首字节超时（15 秒无数据，received=0）。请检查 Windows 防火墙是否放行飞秋/TCP 2425 入站")
             }
         }
         func finish(_ errorText: String?) {
@@ -449,7 +449,7 @@ final class FileTransferService {
                     receiveNext?()
                 })
             case .failed(let error):
-                finish("连接失败：\(error)")
+                finish("连接失败：\(error)。请检查 Windows 防火墙是否放行飞秋/TCP 2425 入站")
             case .cancelled:
                 finish("已取消")
             default:
