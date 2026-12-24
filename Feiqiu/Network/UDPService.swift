@@ -193,11 +193,23 @@ final class UDPService {
     /// success (handed to the network; UDP gives no delivery guarantee)
     /// or an error string when the send itself failed.
     func send(_ data: Data, to address: String, port: UInt16 = IPMSG.port,
+              bindToListenerPort: Bool = false, keepAliveSeconds: Double = 15,
               completion: ((String?) -> Void)? = nil) {
+        // FeiQiu's file pull TCP-connects to the *source port* of the
+        // file-notify UDP packet, not to 2425 (confirmed by Wireshark:
+        // SYN to ephemeral 52062, RST). Binding the notify socket to
+        // local port 2425 makes the pull land on the TCP listener.
+        let params = NWParameters.udp
+        if bindToListenerPort {
+            params.allowLocalEndpointReuse = true
+            params.requiredLocalEndpoint = .hostPort(
+                host: .ipv4(.any),
+                port: NWEndpoint.Port(rawValue: IPMSG.port) ?? 2425)
+        }
         let connection = NWConnection(
             host: NWEndpoint.Host(address),
             port: NWEndpoint.Port(rawValue: port) ?? 2425,
-            using: .udp
+            using: params
         )
         var finished = false
         func finish(_ errorText: String?) {
@@ -213,13 +225,16 @@ final class UDPService {
                 // cancelling right after send loses the receipt and
                 // the message stays "sent, unconfirmed" forever.
                 self.receiveLoop(on: connection, start: false)
-                self.queue.asyncAfter(deadline: .now() + 15) {
+                self.queue.asyncAfter(deadline: .now() + keepAliveSeconds) {
                     connection.cancel()
                 }
             }
         }
         connection.stateUpdateHandler = { [weak self] state in
             if case .ready = state {
+                if bindToListenerPort {
+                    self?.onLog?("文件通知源端点：\(String(describing: connection.currentPath?.localEndpoint))（应为 2425）")
+                }
                 connection.send(content: data, completion: .contentProcessed { error in
                     if let error {
                         self?.onLog?("发送失败 to=\(address)：\(error)")

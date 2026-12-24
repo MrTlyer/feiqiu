@@ -45,7 +45,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.2.9，开始监听")
+        log("App 启动 v0.3.0，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -294,7 +294,7 @@ final class ContactStore: ObservableObject {
         messages.append(message)
         files.registerOffer(.init(messageID: message.id, packetNo: packetNo,
                                   fileID: 0, fileURL: storedURL, fileSize: size))
-        udp.send(packet.serialized(), to: contact.address)
+        udp.send(packet.serialized(), to: contact.address, bindToListenerPort: true, keepAliveSeconds: 180)
         log("已发送文件通知 \(fileName)（\(size) 字节）to=\(contact.address)，等待对方拉取（需 App 前台、TCP 2425 入站可达）")
         persist()
     }
