@@ -45,7 +45,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.3.2，开始监听")
+        log("App 启动 v0.3.3，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
