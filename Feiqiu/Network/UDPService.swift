@@ -116,12 +116,20 @@ final class UDPService {
 
     private func receiveLoop(on connection: NWConnection, start: Bool = true) {
         connections[ObjectIdentifier(connection)] = connection
+        // Set when the connection is cancelled/failed (e.g. the 15s
+        // keep-alive after send expires). receiveMessage then completes
+        // immediately with ECANCELED forever if re-armed, flooding the
+        // debug log with dozens of identical lines per second.
+        var stopped = false
+        var loggedReceiveError = false
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .failed(let error):
+                stopped = true
                 self?.onLog?("入站连接失败 \(connection.endpoint)：\(error)")
                 self?.connections.removeValue(forKey: ObjectIdentifier(connection))
             case .cancelled:
+                stopped = true
                 self?.connections.removeValue(forKey: ObjectIdentifier(connection))
             default:
                 break
@@ -129,8 +137,9 @@ final class UDPService {
         }
         if start { connection.start(queue: queue) }
         func receiveNext() {
-            connection.receiveMessage { [weak self] data, _, _, error in
-                guard let self else { return }
+            guard !stopped else { return }
+            connection.receiveMessage { [weak self] data, _, isComplete, error in
+                guard let self, !stopped else { return }
                 if let data, !data.isEmpty {
                     var from = "?"
                     if case let .hostPort(host, _) = connection.endpoint {
@@ -150,10 +159,25 @@ final class UDPService {
                         self.onLog?("收到无法解析的包 from=\(from) bytes=\(data.count) hex=\(head)")
                     }
                 }
+                if isComplete {
+                    stopped = true
+                    self.connections.removeValue(forKey: ObjectIdentifier(connection))
+                    return
+                }
                 if let error {
-                    // UDP errors (e.g. ICMP unreachable) must not kill the
-                    // receive loop permanently; log and keep receiving.
-                    self.onLog?("接收错误 \(connection.endpoint)：\(error)，继续监听")
+                    if case .posix(let code) = error, code == .ECANCELED {
+                        // Connection was cancelled (keep-alive expiry);
+                        // stop silently instead of re-arming forever.
+                        stopped = true
+                        self.connections.removeValue(forKey: ObjectIdentifier(connection))
+                        return
+                    }
+                    // Other UDP errors (e.g. ICMP unreachable) must not
+                    // kill the receive loop; log once per connection.
+                    if !loggedReceiveError {
+                        loggedReceiveError = true
+                        self.onLog?("接收错误 \(connection.endpoint)：\(error)，继续监听")
+                    }
                 }
                 receiveNext()
             }

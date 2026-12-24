@@ -163,7 +163,19 @@ final class FileTransferService {
         if case let .hostPort(host, _) = connection.endpoint {
             from = "\(host)"
         }
-        onLog?("文件 TCP 入站连接 from=\(from)")
+        onLog?("文件 TCP 入站连接 from=\(connection.endpoint) 本地端点：\(String(describing: connection.currentPath?.localEndpoint))")
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                self?.onLog?("文件 TCP 连接就绪 from=\(from)，等待 GETFILEDATA")
+            case .failed(let error):
+                self?.onLog?("文件 TCP 连接失败 from=\(from)：\(error)")
+            case .cancelled:
+                self?.onLog?("文件 TCP 连接已关闭 from=\(from)")
+            default:
+                break
+            }
+        }
         connection.start(queue: queue)
         var buffer = Data()
         func receiveRequest() {
@@ -172,11 +184,15 @@ final class FileTransferService {
                 guard let self else { return }
                 if let data { buffer.append(data) }
                 if let packet = IPMSGPacket.parse(buffer) {
+                    let raw = String(decoding: buffer, as: UTF8.self)
+                    self.onLog?("文件 TCP 收到请求 from=\(from) bytes=\(buffer.count) 内容：\(raw)")
                     self.serve(packet: packet, on: connection, from: from)
                     return
                 }
                 if isComplete || error != nil || buffer.count > 8192 {
-                    self.onLog?("文件 TCP 请求无法解析 from=\(from) bytes=\(buffer.count)")
+                    let reason = error.map { "\($0)" } ?? (isComplete ? "对方提前断开" : "请求过长")
+                    let head = buffer.prefix(120).map { String(format: "%02x", $0) }.joined(separator: " ")
+                    self.onLog?("文件 TCP 请求无法解析 from=\(from) bytes=\(buffer.count) 原因：\(reason) hex=\(head)")
                     connection.cancel()
                     return
                 }
@@ -203,8 +219,9 @@ final class FileTransferService {
             connection.cancel()
             return
         }
+        onLog?("收到 GETFILEDATA from=\(from) packet=\(packetNo) fileID=\(fileID) offset=\(offset) 原文：\(packet.text)")
         guard let offer = offer(packetNo: packetNo, fileID: fileID) else {
-            onLog?("GETFILEDATA 无对应待发文件 packet=\(packetNo) fileID=\(fileID) from=\(from)")
+            onLog?("GETFILEDATA 无对应待发文件 packet=\(packetNo) fileID=\(fileID) from=\(from)，当前待发：\(offers.keys.sorted().joined(separator: ","))")
             connection.cancel()
             return
         }
@@ -231,7 +248,7 @@ final class FileTransferService {
                     self?.lock.lock()
                     self?.serveConnections.removeValue(forKey: offer.messageID)
                     self?.lock.unlock()
-                    self?.onLog?("文件发送完成 \(offer.fileURL.lastPathComponent) bytes=\(sent)")
+                    self?.onLog?("文件发送完成 \(offer.fileURL.lastPathComponent) to=\(from) 已发送=\(sent)/\(offer.fileSize) 字节")
                     self?.onServeProgress?(offer.messageID, 1, true, nil)
                 })
                 return
@@ -244,7 +261,7 @@ final class FileTransferService {
                     self.lock.lock()
                     self.serveConnections.removeValue(forKey: offer.messageID)
                     self.lock.unlock()
-                    self.onLog?("文件发送中断：\(error)")
+                    self.onLog?("文件发送中断 \(offer.fileURL.lastPathComponent) to=\(from) 已发送=\(sent)/\(offer.fileSize) 字节，原因：\(error)")
                     self.onServeProgress?(offer.messageID,
                                            offer.fileSize > 0 ? Double(sent) / Double(offer.fileSize) : 0,
                                            true, "\(error)")
