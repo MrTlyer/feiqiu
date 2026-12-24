@@ -45,7 +45,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.3.1，开始监听")
+        log("App 启动 v0.3.2，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -294,13 +294,13 @@ final class ContactStore: ObservableObject {
         messages.append(message)
         files.registerOffer(.init(messageID: message.id, packetNo: packetNo,
                                   fileID: 0, fileURL: storedURL, fileSize: size))
-        udp.send(packet.serialized(), to: contact.address, keepAliveSeconds: 180,
-                 prepareLocalPort: { [weak self] localPort in
-                     // FeiQiu pulls from the notify's source port, so
-                     // serve GETFILEDATA on that same local port.
-                     self?.files.startPullListener(port: localPort, timeoutSeconds: 180)
-                 })
-        log("已发送文件通知 \(fileName)（\(size) 字节）to=\(contact.address)，等待对方拉取（需 App 前台、同端口 TCP 监听）")
+        // FeiQiu TCP-pulls from the notify's source port; send via a
+        // BSD socket bound to 2425 so the pull lands on the permanent
+        // TCP 2425 listener (NWConnection binding was ignored by TUN,
+        // and the ephemeral-port listener failed NAT remapping).
+        udp.sendFromBoundPort(packet.serialized(), to: contact.address,
+                              keepAliveSeconds: 180)
+        log("已发送文件通知 \(fileName)（\(size) 字节）to=\(contact.address)，等待对方拉取（需 App 前台、TCP 2425 入站可达）")
         persist()
     }
 

@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Darwin
 
 /// UDP 2425 listener + unicast sender.
 ///
@@ -254,6 +255,123 @@ final class UDPService {
             }
         }
         connection.start(queue: queue)
+    }
+
+
+    /// Send via a raw BSD UDP socket explicitly bound to `bindPort`.
+    /// NWConnection's requiredLocalEndpoint did not take effect under
+    /// Loon TUN (notify source stayed ephemeral, NAT remapped it, and
+    /// FeiQiu's TCP pull to that source port was RST). A bound BSD
+    /// socket makes the notify source port 2425, where the permanent
+    /// TCP pull listener already serves GETFILEDATA. The socket stays
+    /// open for `keepAliveSeconds` to receive the RECVMSG receipt.
+    func sendFromBoundPort(_ data: Data, to address: String,
+                           port: UInt16 = IPMSG.port,
+                           bindPort: UInt16 = IPMSG.port,
+                           keepAliveSeconds: Double = 180,
+                           completion: ((String?) -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let targetIP = Self.resolveIPv4(address) ?? address
+            var targetAddr = in_addr()
+            guard inet_pton(AF_INET, targetIP, &targetAddr) == 1 else {
+                self.onLog?("BSD socket 发送失败：地址无法解析 \(address)")
+                completion?("地址无法解析 \(address)")
+                return
+            }
+            let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else {
+                let e = String(cString: strerror(errno))
+                self.onLog?("BSD socket 创建失败：\(e)")
+                completion?(e)
+                return
+            }
+            var one: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one,
+                       socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one,
+                       socklen_t(MemoryLayout<Int32>.size))
+            var local = sockaddr_in()
+            local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            local.sin_family = sa_family_t(AF_INET)
+            local.sin_port = bindPort.bigEndian
+            local.sin_addr = in_addr(s_addr: 0)  // INADDR_ANY
+            let bindResult = withUnsafePointer(to: &local) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if bindResult != 0 {
+                let e = String(cString: strerror(errno))
+                self.onLog?("BSD socket bind \(bindPort) 失败：\(e)（继续用临时端口发送）")
+            }
+            var actual = sockaddr_in()
+            var actualLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            withUnsafeMutablePointer(to: &actual) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    _ = getsockname(fd, $0, &actualLen)
+                }
+            }
+            let actualPort = UInt16(bigEndian: actual.sin_port)
+            self.onLog?("BSD socket bind 结果=\(bindResult == 0 ? "成功" : "失败") getsockname 实际端口=\(actualPort)（应为 \(bindPort)）")
+            var dest = sockaddr_in()
+            dest.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            dest.sin_family = sa_family_t(AF_INET)
+            dest.sin_port = port.bigEndian
+            dest.sin_addr = targetAddr
+            let sent = data.withUnsafeBytes { raw in
+                withUnsafePointer(to: &dest) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        sendto(fd, raw.baseAddress, data.count, 0, $0,
+                               socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+            if sent < 0 {
+                let e = String(cString: strerror(errno))
+                self.onLog?("BSD socket sendto 失败 to=\(targetIP)：\(e)")
+                close(fd)
+                completion?(e)
+                return
+            }
+            self.onLog?("BSD socket 已发送 \(sent) 字节 to=\(targetIP):\(port) 源端口=\(actualPort)")
+            completion?(nil)
+            // Receive receipts (RECVMSG) on the same socket until timeout.
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                var buffer = [UInt8](repeating: 0, count: 65536)
+                while true {
+                    var peer = sockaddr_in()
+                    var peerLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    let n = withUnsafeMutablePointer(to: &peer) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            recvfrom(fd, &buffer, buffer.count, 0, $0, &peerLen)
+                        }
+                    }
+                    if n <= 0 { break }
+                    var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    var peerAddr = peer.sin_addr
+                    inet_ntop(AF_INET, &peerAddr, &ipBuf, socklen_t(ipBuf.count))
+                    let from = String(cString: ipBuf)
+                    let packetData = Data(buffer[0..<n])
+                    guard let self, let packet = IPMSGPacket.parse(packetData) else { continue }
+                    self.onLog?("收到包（BSD socket）from=\(from) cmd=0x\(String(packet.mode, radix: 16)) user=\(packet.user) bytes=\(n)")
+                    self.onPacket?(packet, from) { replyData in
+                        var replyDest = peer
+                        replyData.withUnsafeBytes { raw in
+                            withUnsafePointer(to: &replyDest) {
+                                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                    _ = sendto(fd, raw.baseAddress, replyData.count, 0, $0,
+                                               socklen_t(MemoryLayout<sockaddr_in>.size))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.queue.asyncAfter(deadline: .now() + keepAliveSeconds) {
+                close(fd)
+            }
+        }
     }
 
     /// Resolve a hostname (MagicDNS) to IPv4, nil if already an IP/fails.
