@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// IP Messenger (FeiQ-compatible) packet:
 /// `version:packetNo:user:host:command:extra`
@@ -170,8 +171,23 @@ struct IPMSGPacket {
         )
     }
 
+    /// FeiQiu's extended version field, as sent by the Windows client
+    /// (2013-era format): `1_lbt6_0#128#<MAC>#0#0#0#4001#9`.
+    /// Plain IPMSG "1" works with some FeiQiu builds but others (X1)
+    /// accept the UDP packets yet drop the TCP GETFILEDATA request
+    /// immediately. iOS hides the real Wi-Fi MAC, so derive a stable
+    /// locally-administered one from identifierForVendor.
+    static let versionField: String = {
+        let uuid = UIDevice.current.identifierForVendor?.uuidString
+            .replacingOccurrences(of: "-", with: "") ?? "020000000001"
+        var mac = Array(uuid.prefix(12).uppercased())
+        while mac.count < 12 { mac.append("0") }
+        mac[1] = "2" // locally administered, unicast
+        return "1_lbt6_0#128#\(String(mac))#0#0#0#4001#9"
+    }()
+
     func serialized() -> Data {
-        let head = "1:\(packetNo):\(user):\(host):\(command):"
+        let head = "\(Self.versionField):\(packetNo):\(user):\(host):\(command):"
         var data = Data(head.utf8)
         data.append(extra)
         return data
