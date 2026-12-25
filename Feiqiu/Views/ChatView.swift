@@ -44,7 +44,7 @@ struct ChatView: View {
             }
             .padding()
         }
-        .navigationTitle(contact.nickname)
+        .navigationTitle(contact.displayName)
         .navigationBarTitleDisplayMode(.inline)
         .fileImporter(isPresented: $showingFilePicker,
                       allowedContentTypes: [.item],

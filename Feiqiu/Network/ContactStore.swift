@@ -46,7 +46,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.3.7，开始监听")
+        log("App 启动 v0.3.8，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -134,8 +134,10 @@ final class ContactStore: ObservableObject {
         let trimmed = address.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
         suppressedAddresses.remove(trimmed)
+        let remark = nickname.trimmingCharacters(in: .whitespaces)
         upsert(Contact(address: trimmed,
-                       nickname: nickname.isEmpty ? trimmed : nickname,
+                       nickname: remark.isEmpty ? trimmed : remark,
+                       remarkName: remark.isEmpty ? nil : remark,
                        isManual: true))
         probe(address: trimmed)
         resolve(trimmed)
@@ -161,7 +163,7 @@ final class ContactStore: ObservableObject {
         }
         messages.removeAll { $0.contactAddress == contact.address }
         contacts.removeAll { $0.address == contact.address }
-        log("已删除联系人 \(contact.nickname)（\(contact.address)）及聊天记录")
+        log("已删除联系人 \(contact.displayName)（\(contact.address)）及聊天记录")
         persist()
     }
 
@@ -579,15 +581,30 @@ final class ContactStore: ObservableObject {
         }
         if let idx = contacts.firstIndex(where: { $0.address == contact.address }) {
             var existing = contacts[idx]
-            if !contact.nickname.isEmpty { existing.nickname = contact.nickname }
+            if contact.isManual {
+                // Manual add/re-add is the only path that sets the remark.
+                existing.remarkName = contact.remarkName
+                existing.nickname = contact.nickname
+            } else if !contact.nickname.isEmpty {
+                // Peer updates (ANSENTRY/BR_ENTRY/message) only refresh
+                // the peer nickname; never overwrite the user's remark.
+                existing.peerNickname = contact.nickname
+                if existing.remarkName == nil && !existing.isManual {
+                    existing.nickname = contact.nickname
+                }
+            }
             if !contact.hostName.isEmpty { existing.hostName = contact.hostName }
             existing.isManual = existing.isManual || contact.isManual
             if let seen = contact.lastSeen { existing.lastSeen = seen }
             contacts[idx] = existing
         } else {
+            var contact = contact
+            if !contact.isManual && contact.peerNickname.isEmpty {
+                contact.peerNickname = contact.nickname
+            }
             contacts.append(contact)
         }
-        contacts.sort { $0.nickname < $1.nickname }
+        contacts.sort { $0.displayName < $1.displayName }
     }
 
     // MARK: - Persistence (UserDefaults JSON; swap for a real store later)
@@ -606,7 +623,14 @@ final class ContactStore: ObservableObject {
     private func loadPersisted() {
         if let data = UserDefaults.standard.data(forKey: "manualContacts"),
            let saved = try? JSONDecoder().decode([Contact].self, from: data) {
-            contacts = saved
+            contacts = saved.map { contact in
+                var contact = contact
+                if contact.isManual, contact.remarkName == nil,
+                   !contact.nickname.isEmpty, contact.nickname != contact.address {
+                    contact.remarkName = contact.nickname
+                }
+                return contact
+            }
         }
         if let data = UserDefaults.standard.data(forKey: "messages"),
            let saved = try? JSONDecoder().decode([ChatMessage].self, from: data) {

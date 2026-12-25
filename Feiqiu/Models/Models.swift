@@ -4,13 +4,27 @@ struct Contact: Identifiable, Hashable, Codable {
     var id: String { address }
     /// IP or MagicDNS hostname.
     var address: String
+    /// Legacy/display fallback. For manual contacts this holds the
+    /// remark (or address); peer updates must not overwrite it.
     var nickname: String
+    /// User-set remark name. Takes priority over the peer nickname
+    /// and is never changed by ANSENTRY/message updates.
+    var remarkName: String? = nil
+    /// Nickname reported by the peer (ANSENTRY/BR_ENTRY/message).
+    var peerNickname: String = ""
     var hostName: String = ""
     var isManual: Bool = false
     /// Resolved IPv4 for a MagicDNS hostname; incoming packets carry the
     /// raw IP, so this maps them back to the manual (domain) contact.
     var resolvedAddress: String? = nil
     var lastSeen: Date? = nil
+
+    /// Remark first, then peer nickname, then legacy nickname/address.
+    var displayName: String {
+        if let remarkName, !remarkName.isEmpty { return remarkName }
+        if !peerNickname.isEmpty { return peerNickname }
+        return nickname.isEmpty ? address : nickname
+    }
 
     var isOnline: Bool {
         guard let lastSeen else { return false }

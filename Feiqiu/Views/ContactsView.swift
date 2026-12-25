@@ -16,7 +16,7 @@ struct ContactsView: View {
                                 .fill(contact.isOnline ? Color.green : Color.gray)
                                 .frame(width: 10, height: 10)
                             VStack(alignment: .leading) {
-                                Text(contact.nickname)
+                                Text(contact.displayName)
                                 Text(contact.address)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -86,7 +86,7 @@ struct AddContactView: View {
                 TextField("IP 或 MagicDNS 域名", text: $address)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
-                TextField("昵称（可空）", text: $nickname)
+                TextField("备注名（可空）", text: $nickname)
             }
             .navigationTitle("添加联系人")
             .toolbar {
