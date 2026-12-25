@@ -48,7 +48,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.4.3，开始监听")
+        log("App 启动 v0.4.4，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -144,6 +144,40 @@ final class ContactStore: ObservableObject {
         probe(address: trimmed)
         resolve(trimmed)
         persist()
+    }
+
+    /// Edit a contact's remark name and address (IP/domain) in place.
+    /// Chat history follows the new address; returns false when the
+    /// new address already belongs to another contact.
+    @discardableResult
+    func editContact(_ contact: Contact, newAddress: String, remark: String) -> Bool {
+        let trimmed = newAddress.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty,
+              let idx = contacts.firstIndex(where: { $0.address == contact.address })
+        else { return false }
+        if trimmed != contact.address,
+           contacts.contains(where: { $0.address == trimmed }) {
+            log("编辑联系人失败：\(trimmed) 已存在")
+            return false
+        }
+        let cleanRemark = remark.trimmingCharacters(in: .whitespaces)
+        contacts[idx].remarkName = cleanRemark.isEmpty ? nil : cleanRemark
+        contacts[idx].nickname = cleanRemark.isEmpty ? trimmed : cleanRemark
+        contacts[idx].isManual = true
+        if trimmed != contact.address {
+            contacts[idx].address = trimmed
+            contacts[idx].resolvedAddress = nil
+            contacts[idx].lastSeen = nil
+            for i in messages.indices where messages[i].contactAddress == contact.address {
+                messages[i].contactAddress = trimmed
+            }
+            suppressedAddresses.remove(trimmed)
+        }
+        log("已编辑联系人 \(contacts[idx].displayName)（\(trimmed)）")
+        probe(address: trimmed)
+        resolve(trimmed)
+        persist()
+        return true
     }
 
     /// Export all added contacts as JSON backup data.

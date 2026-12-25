@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct ContactsView: View {
@@ -6,6 +7,7 @@ struct ContactsView: View {
     @State private var showingAdd = false
     @State private var showingSettings = false
     @State private var showingDebugLog = false
+    @State private var editingContact: Contact?
 
     var body: some View {
         NavigationStack {
@@ -24,12 +26,18 @@ struct ContactsView: View {
                             }
                         }
                     }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) {
                             store.deleteContact(contact)
                         } label: {
                             Label("删除", systemImage: "trash")
                         }
+                        Button {
+                            editingContact = contact
+                        } label: {
+                            Label("编辑", systemImage: "pencil")
+                        }
+                        .tint(.blue)
                     }
                 }
                 .onDelete { offsets in
@@ -71,6 +79,9 @@ struct ContactsView: View {
             .sheet(isPresented: $showingAdd) { AddContactView() }
             .sheet(isPresented: $showingSettings) { SettingsView() }
             .sheet(isPresented: $showingDebugLog) { DebugLogView() }
+            .sheet(item: $editingContact) { contact in
+                EditContactView(contact: contact)
+            }
         }
     }
 }
@@ -95,6 +106,56 @@ struct AddContactView: View {
                     Button("添加") {
                         store.addManualContact(address: address, nickname: nickname)
                         dismiss()
+                    }
+                    .disabled(address.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+struct EditContactView: View {
+    @EnvironmentObject private var store: ContactStore
+    @Environment(\.dismiss) private var dismiss
+    let contact: Contact
+    @State private var address: String
+    @State private var remark: String
+    @State private var errorText: String?
+
+    init(contact: Contact) {
+        self.contact = contact
+        _address = State(initialValue: contact.address)
+        _remark = State(initialValue: contact.remarkName ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("名称") {
+                    TextField("备注名（可空，空则显示对方昵称）", text: $remark)
+                }
+                Section("IP / 域名") {
+                    TextField("IP 或 MagicDNS 域名", text: $address)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                }
+                if let errorText {
+                    Text(errorText).font(.footnote).foregroundStyle(.red)
+                }
+            }
+            .navigationTitle("编辑联系人")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        if store.editContact(contact, newAddress: address, remark: remark) {
+                            dismiss()
+                        } else {
+                            errorText = "保存失败：该 IP/域名已存在于联系人列表"
+                        }
                     }
                     .disabled(address.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
@@ -171,40 +232,123 @@ struct SettingsView: View {
 struct DebugLogView: View {
     @EnvironmentObject private var store: ContactStore
     @Environment(\.dismiss) private var dismiss
+    @State private var selectAllTrigger = 0
+    @State private var selectedText = ""
+    @State private var copiedHint: String?
+
+    private var logText: String {
+        store.debugLog.isEmpty
+            ? "暂无日志。让对方发一条消息，看这里有没有「收到包」。没有 = 包没到手机（查 Loon 入站/网络）；有但聊天页没显示 = App 解析或联系人匹配问题。"
+            : store.debugLog.joined(separator: "\n")
+    }
 
     var body: some View {
         NavigationStack {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(store.debugLog.enumerated()), id: \.offset) { index, line in
-                            Text(line)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .id(index)
-                        }
-                        if store.debugLog.isEmpty {
-                            Text("暂无日志。让对方发一条消息，看这里有没有「收到包」。没有 = 包没到手机（查 Loon 入站/网络）；有但聊天页没显示 = App 解析或联系人匹配问题。")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
+            LogTextView(text: logText,
+                        selectAllTrigger: selectAllTrigger,
+                        onSelectionChange: { selectedText = $0 })
+                .padding(.horizontal, 8)
+                .navigationTitle("调试日志")
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("清空") { store.clearLog() }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Menu {
+                            Button {
+                                selectAllTrigger += 1
+                            } label: { Label("全选", systemImage: "selection.pin.in.out") }
+                            Button {
+                                UIPasteboard.general.string = logText
+                                showCopied("已复制全部")
+                            } label: { Label("复制全部", systemImage: "doc.on.doc") }
+                            Button {
+                                UIPasteboard.general.string = selectedText
+                                showCopied("已复制选中")
+                            } label: { Label("复制选中", systemImage: "doc.on.clipboard") }
+                            .disabled(selectedText.isEmpty)
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                        Button("完成") { dismiss() }
+                    }
                 }
-                .onChange(of: store.debugLog.count) { _, count in
-                    if count > 0 { proxy.scrollTo(count - 1, anchor: .bottom) }
+                .overlay(alignment: .bottom) {
+                    if let copiedHint {
+                        Text(copiedHint)
+                            .font(.footnote)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.bottom, 12)
+                    }
                 }
+        }
+    }
+
+    private func showCopied(_ hint: String) {
+        copiedHint = hint
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            copiedHint = nil
+        }
+    }
+}
+
+/// Selectable read-only log text. UITextView gives the native
+/// long-press menu (Select / Select All / Copy) that per-line
+/// SwiftUI Text does not.
+struct LogTextView: UIViewRepresentable {
+    var text: String
+    var selectAllTrigger: Int
+    var onSelectionChange: (String) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onSelectionChange) }
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        view.textColor = .label
+        view.backgroundColor = .clear
+        view.delegate = context.coordinator
+        view.text = text
+        context.coordinator.lastSelectAllTrigger = selectAllTrigger
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        if view.text != text {
+            // Keep following new lines only when already at the bottom,
+            // so a selection being read/copied is not yanked away.
+            let atBottom = view.contentOffset.y + view.bounds.height
+                >= view.contentSize.height - 40
+            let selected = view.selectedRange
+            view.text = text
+            if selected.length > 0, selected.location + selected.length <= (text as NSString).length {
+                view.selectedRange = selected
+            } else if atBottom {
+                view.scrollRangeToVisible(NSRange(location: (text as NSString).length, length: 0))
             }
-            .navigationTitle("调试日志")
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("清空") { store.clearLog() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
+        }
+        if selectAllTrigger != context.coordinator.lastSelectAllTrigger {
+            context.coordinator.lastSelectAllTrigger = selectAllTrigger
+            view.becomeFirstResponder()
+            view.selectAll(nil)
+        }
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        private let onSelectionChange: (String) -> Void
+        var lastSelectAllTrigger = 0
+        init(_ onSelectionChange: @escaping (String) -> Void) {
+            self.onSelectionChange = onSelectionChange
+        }
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            let range = textView.selectedRange
+            let selected = range.length > 0
+                ? (textView.text as NSString).substring(with: range) : ""
+            DispatchQueue.main.async { self.onSelectionChange(selected) }
         }
     }
 }
