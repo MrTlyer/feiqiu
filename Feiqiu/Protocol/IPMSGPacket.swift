@@ -58,6 +58,29 @@ struct IPMSGPacket {
         return GBKCodec.decode(Data(body), utf8Opt: hasUTF8Opt)
     }
 
+    /// Text for display: FeiQiu appends a font descriptor like
+    /// `{/font;-11 0 0 0 400 ... 微软雅黑 8404992;}` to messages;
+    /// strip it (and any similar `{/...;}` tag) before showing.
+    var displayText: String {
+        var result = text
+        while let open = result.range(of: "{/"),
+              let close = result.range(of: ";}", range: open.lowerBound..<result.endIndex) {
+            result.removeSubrange(open.lowerBound..<close.upperBound)
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// True when the text body is actually the raw attachment list
+    /// (`fileID:filename:size:mtime:attr:`) rather than a message.
+    /// Some FeiQiu builds put it before the NUL, so showing it as a
+    /// text bubble duplicates the file bubble.
+    var textIsAttachmentList: Bool {
+        guard hasFileAttach, !attachments.isEmpty else { return false }
+        let body = displayText.trimmingCharacters(in: CharacterSet(charactersIn: "\u{07}"))
+        return attachments.contains { body.hasPrefix("\(String($0.fileID, radix: 16)):") && body.contains($0.fileName) }
+            || Self.parseAttachmentEntry(body) != nil
+    }
+
     /// Parsed attachment list (empty unless FILEATTACHOPT with a NUL section).
     var attachments: [FileAttachment] {
         guard hasFileAttach,

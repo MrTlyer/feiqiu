@@ -398,7 +398,15 @@ final class FileTransferService {
             withUnsafeMutablePointer(to: &local) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &llen) }
             }
-            self.onLog?("文件下载 TCP 已连接(BSD) to=\(host):2425 本地端口=\(UInt16(bigEndian: local.sin_port))")
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var localAddr = local.sin_addr
+            inet_ntop(AF_INET, &localAddr, &ipBuf, socklen_t(ipBuf.count))
+            let localIP = String(cString: ipBuf)
+            // Local source IP matters: some FeiQiu builds (X1) check the
+            // pull connection's source IP against the address the file
+            // notice was sent to, and drop it on mismatch. Over Loon's
+            // TUN this is a 198.19.x.x fake-IP, not the Tailscale IP.
+            self.onLog?("文件下载 TCP 已连接(BSD) to=\(host):2425 本地源=\(localIP):\(UInt16(bigEndian: local.sin_port))")
             var tv2 = timeval(tv_sec: 30, tv_usec: 0)
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv2, socklen_t(MemoryLayout<timeval>.size))
             let extra = String(format: "%x:%x:%x:", packetNo, fileID, 0)

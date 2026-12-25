@@ -48,7 +48,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.4.5，开始监听")
+        log("App 启动 v0.4.6，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -616,9 +616,10 @@ final class ContactStore: ObservableObject {
                            nickname: contacts.contains(where: { $0.address == address }) ? "" : packet.user,
                            hostName: packet.host, lastSeen: Date()))
             let attachments = packet.attachments
-            if !packet.text.isEmpty || attachments.isEmpty {
-                log("收到消息 from=\(rawAddress) user=\(packet.user)：\(packet.text)")
-                messages.append(ChatMessage(contactAddress: address, text: packet.text,
+            let displayText = packet.displayText
+            if attachments.isEmpty || (!displayText.isEmpty && !packet.textIsAttachmentList) {
+                log("收到消息 from=\(rawAddress) user=\(packet.user)：\(displayText)")
+                messages.append(ChatMessage(contactAddress: address, text: displayText,
                                             isOutgoing: false, delivered: true))
             }
             for attachment in attachments {
