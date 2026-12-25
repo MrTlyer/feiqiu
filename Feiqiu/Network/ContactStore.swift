@@ -23,6 +23,8 @@ final class ContactStore: ObservableObject {
     private var receiptTimeouts: [UUID: Task<Void, Never>] = [:]
     private static let receiptTimeoutSeconds: UInt64 = 5
     private var presenceTimer: Task<Void, Never>?
+    private var exitTimers: [String: Task<Void, Never>] = [:]
+    private var textTriedAddresses: [UUID: Set<String>] = [:]
 
     private var userName: String { "feiqiu-ios" }  // NSUserName() is macOS-only
     /// Identity as in v0.3.7 (fixed "feiqiu-iphone" in v0.4.1 broke
@@ -48,7 +50,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.4.7，开始监听")
+        log("App 启动 v0.4.8，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -96,16 +98,25 @@ final class ContactStore: ObservableObject {
 
     /// Map an incoming raw IP back to a manual contact added by domain.
     private func canonicalAddress(for incoming: String) -> String {
-        if contacts.contains(where: { $0.address == incoming }) { return incoming }
+        if let match = contacts.first(where: { $0.allAddresses.contains(incoming) }) {
+            return match.address
+        }
         if let match = contacts.first(where: { $0.resolvedAddress == incoming }) {
             return match.address
         }
         return incoming
     }
 
+    private func resolved(_ address: String, of contact: Contact) -> String {
+        address == contact.address ? (contact.resolvedAddress ?? address) : address
+    }
+    private func preferredTarget(of contact: Contact) -> String {
+        resolved(contact.preferredAddresses.first ?? contact.address, of: contact)
+    }
+
     private func resolveManualContacts() {
         for contact in contacts where contact.isManual {
-            resolve(contact.address)
+            for a in contact.allAddresses { resolve(a) }
         }
     }
 
@@ -137,6 +148,11 @@ final class ContactStore: ObservableObject {
         guard !trimmed.isEmpty else { return }
         suppressedAddresses.remove(trimmed)
         let remark = nickname.trimmingCharacters(in: .whitespaces)
+        if let idx = contacts.firstIndex(where: { $0.allAddresses.contains(trimmed) }) {
+            if !remark.isEmpty { contacts[idx].remarkName = remark }
+            contacts[idx].isManual = true
+            probe(address: trimmed); resolve(trimmed); persist(); return
+        }
         upsert(Contact(address: trimmed,
                        nickname: remark.isEmpty ? trimmed : remark,
                        remarkName: remark.isEmpty ? nil : remark,
@@ -150,16 +166,27 @@ final class ContactStore: ObservableObject {
     /// Chat history follows the new address; returns false when the
     /// new address already belongs to another contact.
     @discardableResult
-    func editContact(_ contact: Contact, newAddress: String, remark: String) -> Bool {
+    func editContact(_ contact: Contact, newAddress: String, remark: String, extraAddresses: String = "") -> Bool {
         let trimmed = newAddress.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty,
               let idx = contacts.firstIndex(where: { $0.address == contact.address })
         else { return false }
         if trimmed != contact.address,
-           contacts.contains(where: { $0.address == trimmed }) {
+           contacts.contains(where: { $0.address != contact.address && $0.allAddresses.contains(trimmed) }) {
             log("编辑联系人失败：\(trimmed) 已存在")
             return false
         }
+        let extras = extraAddresses.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && $0 != trimmed }
+        if extras.contains(where: { e in
+            contacts.contains(where: { $0.address != contact.address && $0.allAddresses.contains(e) })
+        }) {
+            log("编辑联系人失败：其他地址已被占用")
+            return false
+        }
+        contacts[idx].extraAddresses = extras.isEmpty ? nil : extras
+        for e in extras { suppressedAddresses.remove(e); probe(address: e); resolve(e) }
         let cleanRemark = remark.trimmingCharacters(in: .whitespaces)
         contacts[idx].remarkName = cleanRemark.isEmpty ? nil : cleanRemark
         contacts[idx].nickname = cleanRemark.isEmpty ? trimmed : cleanRemark
@@ -186,7 +213,8 @@ final class ContactStore: ObservableObject {
             ContactBackup.Entry(address: $0.address,
                                 remarkName: $0.remarkName,
                                 nickname: $0.peerNickname.isEmpty ? $0.nickname : $0.peerNickname,
-                                isManual: $0.isManual)
+                                isManual: $0.isManual,
+                                addresses: $0.allAddresses)
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -212,14 +240,17 @@ final class ContactStore: ObservableObject {
             guard !address.isEmpty else { continue }
             suppressedAddresses.remove(address)
             let remark = entry.remarkName?.trimmingCharacters(in: .whitespaces)
-            upsert(Contact(address: address,
+            var c = Contact(address: address,
                            nickname: (remark?.isEmpty == false) ? remark! : (entry.nickname.isEmpty ? address : entry.nickname),
                            remarkName: (remark?.isEmpty == false) ? remark : nil,
-                           isManual: true))
+                           isManual: true)
+            c.extraAddresses = (entry.addresses ?? []).filter { $0 != address }
+            upsert(c)
             probe(address: address)
             resolve(address)
             imported += 1
         }
+        mergeDuplicateContacts()
         persist()
         log("导入联系人备份：\(imported) 个，当前共 \(contacts.count) 个")
         return imported
@@ -231,7 +262,7 @@ final class ContactStore: ObservableObject {
     /// scans do not immediately bring it back; if that peer sends a
     /// message, or the user re-adds it manually, it returns.
     func deleteContact(_ contact: Contact) {
-        suppressedAddresses.insert(contact.address)
+        for a in contact.allAddresses { suppressedAddresses.insert(a) }
         if let resolved = contact.resolvedAddress {
             suppressedAddresses.insert(resolved)
         }
@@ -258,7 +289,8 @@ final class ContactStore: ObservableObject {
         guard !contacts.isEmpty else { return }
         probeStep += 1
         for contact in contacts {
-            let address = contact.resolvedAddress ?? contact.address
+          for rawAddr in contact.allAddresses {
+            let address = resolved(rawAddr, of: contact)
             if contact.isOnline {
                 probe(address: address)
             } else {
@@ -276,6 +308,7 @@ final class ContactStore: ObservableObject {
                 log("离线探测 \(name) -> \(contact.displayName) (\(address)) 第\(probeStep)轮")
                 probe(address: address)
             }
+          }
         }
         log("上线宣告 BR_ENTRY -> \(contacts.count) 个联系人")
     }
@@ -333,9 +366,15 @@ final class ContactStore: ObservableObject {
     /// no RECVMSG within the timeout marks it sent-unconfirmed, since
     /// inbound UDP receipts may be unreachable (e.g. Tailscale via Loon)
     /// even though the peer got the message.
-    private func transmit(messageID: UUID) {
+    private func transmit(messageID: UUID, target: String? = nil) {
         guard let idx = messages.firstIndex(where: { $0.id == messageID }) else { return }
         let message = messages[idx]
+        let contact = contacts.first(where: { $0.address == message.contactAddress })
+        let dest = target ?? contact.map { preferredTarget(of: $0) } ?? message.contactAddress
+        textTriedAddresses[messageID, default: []].insert(dest)
+        if let contact, contact.allAddresses.count > 1 {
+            log("消息发送路由 to=\(dest)（优先WiFi，失败切TS）")
+        }
         let (body, needsUTF8) = GBKCodec.encodeForSend(message.text)
         var command = IPMSG.sendMsg | IPMSG.sendCheckOpt
         if needsUTF8 { command |= IPMSG.utf8Opt }
@@ -344,7 +383,7 @@ final class ContactStore: ObservableObject {
                                  command: command, extra: body)
         messages[idx].packetNo = packetNo
         persist()
-        udp.send(packet.serialized(), to: message.contactAddress) { [weak self] errorText in
+        udp.send(packet.serialized(), to: dest) { [weak self] errorText in
             Task { @MainActor in
                 guard let self, let errorText else { return }
                 self.receiptTimeouts[messageID]?.cancel()
@@ -352,7 +391,7 @@ final class ContactStore: ObservableObject {
                 self.updateMessage(messageID) {
                     if !$0.delivered { $0.sendState = .failed }
                 }
-                self.log("消息发送失败 to=\(message.contactAddress)：\(errorText)")
+                self.log("消息发送失败 to=\(dest)：\(errorText)")
                 self.persist()
             }
         }
@@ -368,6 +407,17 @@ final class ContactStore: ObservableObject {
             guard let idx = self.messages.firstIndex(where: { $0.id == messageID }),
                   self.messages[idx].sendState == .sending,
                   !self.messages[idx].delivered else { return }
+            // No receipt via preferred route: try the other address once.
+            let msg = self.messages[idx]
+            if let contact = self.contacts.first(where: { $0.address == msg.contactAddress }) {
+                let tried = self.textTriedAddresses[messageID] ?? []
+                if let alt = contact.preferredAddresses.map({ self.resolved($0, of: contact) })
+                    .first(where: { !tried.contains($0) }) {
+                    self.log("消息未确认，切换地址重发 to=\(alt)")
+                    self.transmit(messageID: messageID, target: alt)
+                    return
+                }
+            }
             self.messages[idx].sendState = .sentUnconfirmed
             self.log("消息 \(Self.receiptTimeoutSeconds) 秒未收到送达确认，标记为已发送（未确认）")
             self.persist()
@@ -426,7 +476,9 @@ final class ContactStore: ObservableObject {
                                   fileID: 0, fileURL: storedURL, fileSize: size))
         // Ensure the TCP pull listener is up before announcing.
         files.startListening()
-        let target = contact.resolvedAddress ?? contact.address
+        let target = preferredTarget(of: contact)
+        let altTarget = contact.preferredAddresses.map { resolved($0, of: contact) }
+            .first(where: { $0 != target })
         let notifyData = packet.serialized()
         let messageID = message.id
         // First-send-no-reaction fix: Windows FeiQiu ignores a file
@@ -439,31 +491,32 @@ final class ContactStore: ObservableObject {
         // back (same packetNo, so the peer dedupes a double delivery).
         log("文件发送预热：先发 BR_ENTRY to=\(target)，再发文件通知 \(fileName)")
         probe(address: target)
-        let sendNotify: (String) -> Void = { [weak self] label in
+        let sendNotify: (String, String) -> Void = { [weak self] label, dest in
             guard let self else { return }
-            self.udp.sendFromBoundPort(notifyData, to: target,
+            self.udp.sendFromBoundPort(notifyData, to: dest,
                                        keepAliveSeconds: 180) { errorText in
                 Task { @MainActor in
                     if let errorText {
-                        self.log("文件通知发送失败（\(label)）\(fileName) to=\(target)：\(errorText)")
+                        self.log("文件通知发送失败（\(label)）\(fileName) to=\(dest)：\(errorText)")
                     } else {
-                        self.log("文件通知已发出（\(label)）\(fileName)（\(size) 字节）to=\(target) packet=\(packetNo)，等待对方拉取")
+                        self.log("文件通知已发出（\(label)）\(fileName)（\(size) 字节）to=\(dest) packet=\(packetNo)，等待对方拉取")
                     }
                 }
             }
         }
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 400_000_000)
-            sendNotify("首次")
+            sendNotify("首次", target)
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard let self,
                   let idx = self.messages.firstIndex(where: { $0.id == messageID }),
                   !self.messages[idx].delivered,
                   self.messages[idx].fileState == .offered else { return }
-            self.log("文件通知 1.5 秒未收到送达确认，重发一次 \(fileName)")
-            self.probe(address: target)
+            let dest = altTarget ?? target
+            self.log("文件通知 1.5 秒未收到送达确认，\(altTarget == nil ? "重发一次" : "切换地址重发") \(fileName) to=\(dest)")
+            self.probe(address: dest)
             try? await Task.sleep(nanoseconds: 300_000_000)
-            sendNotify("重发")
+            sendNotify("重发", dest)
         }
         persist()
     }
@@ -597,10 +650,16 @@ final class ContactStore: ObservableObject {
         // Any packet from a known contact proves it is online,
         // whatever the command (except BR_EXIT).
         if packet.mode != IPMSG.brExit,
-           let idx = contacts.firstIndex(where: { $0.address == address }),
-           !contacts[idx].isOnline {
+           let idx = contacts.firstIndex(where: { $0.address == address }) {
+            exitTimers[rawAddress]?.cancel(); exitTimers[rawAddress] = nil
+            let wasOnline = contacts[idx].isOnline
             contacts[idx].lastSeen = Date()
-            log("联系人上线 \(contacts[idx].displayName) (\(rawAddress)) cmd=0x\(String(packet.mode, radix: 16))")
+            var seen = contacts[idx].addressSeen ?? [:]
+            seen[rawAddress] = Date(); contacts[idx].addressSeen = seen
+            if contacts[idx].peerUser == nil { contacts[idx].peerUser = packet.user }
+            if !wasOnline {
+                log("联系人上线 \(contacts[idx].displayName) (\(rawAddress)) cmd=0x\(String(packet.mode, radix: 16))")
+            }
         }
         if address != rawAddress {
             log("入站 IP \(rawAddress) 匹配手动联系人 \(address)")
@@ -613,13 +672,25 @@ final class ContactStore: ObservableObject {
             }
             upsert(Contact(address: address,
                            nickname: packet.text.isEmpty ? packet.user : packet.text,
-                           hostName: packet.host, lastSeen: Date()))
+                           hostName: packet.host, lastSeen: Date(), peerUser: packet.user))
             replyAnsEntry(to: rawAddress, reply: reply)
         case IPMSG.brExit:
-            if let idx = contacts.firstIndex(where: { $0.address == address }) {
-                contacts[idx].lastSeen = nil
+            // Same machine on TS+WiFi flaps BR_EXIT; delay 60s and
+            // cancel if any address speaks again.
+            log("收到 BR_EXIT from=\(rawAddress) user=\(packet.user)，60秒后确认下线")
+            exitTimers[rawAddress]?.cancel()
+            let exitAt = Date()
+            exitTimers[rawAddress] = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                guard !Task.isCancelled, let self,
+                      let idx = self.contacts.firstIndex(where: { $0.address == address })
+                else { return }
+                let seen = self.contacts[idx].addressSeen ?? [:]
+                if seen.values.contains(where: { $0 > exitAt }) { return }
+                self.contacts[idx].lastSeen = nil
+                self.log("联系人确认下线 \(self.contacts[idx].displayName)")
+                self.persist()
             }
-            log("联系人下线 BR_EXIT from=\(rawAddress) user=\(packet.user)")
         case 0:
             // FeiQiu's online-diagnosis sends NOOPERATION + BR_ENTRY and
             // waits for a reaction; answer NOOPERATION with ANSENTRY too,
@@ -635,14 +706,14 @@ final class ContactStore: ObservableObject {
             }
             upsert(Contact(address: address,
                            nickname: packet.text.isEmpty ? packet.user : packet.text,
-                           hostName: packet.host, lastSeen: Date()))
+                           hostName: packet.host, lastSeen: Date(), peerUser: packet.user))
         case IPMSG.sendMsg:
             // An explicit message resurrects a swipe-deleted contact.
             suppressedAddresses.remove(address)
             suppressedAddresses.remove(rawAddress)
             upsert(Contact(address: address,
                            nickname: contacts.contains(where: { $0.address == address }) ? "" : packet.user,
-                           hostName: packet.host, lastSeen: Date()))
+                           hostName: packet.host, lastSeen: Date(), peerUser: packet.user))
             let attachments = packet.attachments
             let displayText = packet.displayText
             if attachments.isEmpty || (!displayText.isEmpty && !packet.textIsAttachmentList) {
@@ -698,7 +769,22 @@ final class ContactStore: ObservableObject {
         if !contact.isManual && suppressedAddresses.contains(contact.address) {
             return
         }
-        if let idx = contacts.firstIndex(where: { $0.address == contact.address }) {
+        // Same machine arriving on its other address (same host+user)
+        // merges into the existing contact instead of duplicating.
+        var contact = contact
+        if !contacts.contains(where: { $0.allAddresses.contains(contact.address) }),
+           !contact.hostName.isEmpty,
+           let idx = contacts.firstIndex(where: {
+               $0.hostName == contact.hostName &&
+               ($0.peerUser == nil || contact.peerUser == nil || $0.peerUser == contact.peerUser)
+           }) {
+            var extras = contacts[idx].extraAddresses ?? []
+            if !extras.contains(contact.address) { extras.append(contact.address) }
+            contacts[idx].extraAddresses = extras
+            log("合并地址 \(contact.address) -> \(contacts[idx].displayName)（同主机 \(contact.hostName)）")
+            contact.address = contacts[idx].address
+        }
+        if let idx = contacts.firstIndex(where: { $0.allAddresses.contains(contact.address) }) {
             var existing = contacts[idx]
             if contact.isManual {
                 // Manual add/re-add is the only path that sets the remark.
@@ -713,6 +799,12 @@ final class ContactStore: ObservableObject {
                 }
             }
             if !contact.hostName.isEmpty { existing.hostName = contact.hostName }
+            if existing.peerUser == nil { existing.peerUser = contact.peerUser }
+            var extras = existing.extraAddresses ?? []
+            for a in contact.allAddresses where a != existing.address && !extras.contains(a) {
+                extras.append(a)
+            }
+            existing.extraAddresses = extras.isEmpty ? nil : extras
             existing.isManual = existing.isManual || contact.isManual
             if let seen = contact.lastSeen { existing.lastSeen = seen }
             contacts[idx] = existing
@@ -724,6 +816,57 @@ final class ContactStore: ObservableObject {
             contacts.append(contact)
         }
         contacts.sort { $0.displayName < $1.displayName }
+    }
+
+    /// Merge existing duplicates: same host, or remarks differing only
+    /// by -TS/-WiFi suffix (MI-TS + mi-WiFi). History moves to keeper.
+    func mergeDuplicateContacts() {
+        func base(_ c: Contact) -> String {
+            var name = (c.remarkName ?? "").lowercased()
+            for suf in ["-ts", "-wifi", "-wi-fi", "_ts", "_wifi"] where name.hasSuffix(suf) {
+                name = String(name.dropLast(suf.count))
+            }
+            return name
+        }
+        var changed = true
+        while changed {
+            changed = false
+            outer: for i in contacts.indices {
+                for j in contacts.indices where j > i {
+                    let a = contacts[i], b = contacts[j]
+                    let sameHost = !a.hostName.isEmpty && a.hostName == b.hostName
+                    let sameBase = !base(a).isEmpty && base(a) == base(b)
+                    guard sameHost || sameBase else { continue }
+                    var keeper = a
+                    var extras = keeper.extraAddresses ?? []
+                    for addr in b.allAddresses where addr != keeper.address && !extras.contains(addr) {
+                        extras.append(addr)
+                    }
+                    keeper.extraAddresses = extras
+                    if sameBase, let r = keeper.remarkName {
+                        var name = r
+                        for suf in ["-TS", "-WiFi", "-ts", "-wifi", "-Wi-Fi"] where name.hasSuffix(suf) {
+                            name = String(name.dropLast(suf.count))
+                        }
+                        keeper.remarkName = name
+                    }
+                    if keeper.hostName.isEmpty { keeper.hostName = b.hostName }
+                    if keeper.peerUser == nil { keeper.peerUser = b.peerUser }
+                    keeper.isManual = keeper.isManual || b.isManual
+                    if let seen = b.lastSeen, seen > (keeper.lastSeen ?? .distantPast) {
+                        keeper.lastSeen = seen
+                    }
+                    contacts[i] = keeper
+                    for m in messages.indices where messages[m].contactAddress == b.address {
+                        messages[m].contactAddress = keeper.address
+                    }
+                    log("已合并联系人 \(b.displayName)（\(b.address)）-> \(keeper.displayName)，地址：\(keeper.allAddresses.joined(separator: ", "))")
+                    contacts.remove(at: j)
+                    changed = true
+                    break outer
+                }
+            }
+        }
     }
 
     // MARK: - Persistence (UserDefaults JSON; swap for a real store later)
@@ -771,5 +914,6 @@ final class ContactStore: ObservableObject {
         if let saved = UserDefaults.standard.stringArray(forKey: "suppressedAddresses") {
             suppressedAddresses = Set(saved)
         }
+        mergeDuplicateContacts()
     }
 }

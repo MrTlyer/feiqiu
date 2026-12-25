@@ -18,6 +18,31 @@ struct Contact: Identifiable, Hashable, Codable {
     /// raw IP, so this maps them back to the manual (domain) contact.
     var resolvedAddress: String? = nil
     var lastSeen: Date? = nil
+    /// Additional addresses for the same machine (e.g. TS + WiFi).
+    /// Optional so contacts persisted before v0.4.8 still decode.
+    var extraAddresses: [String]? = nil
+    /// Last packet time per raw address, for route preference.
+    var addressSeen: [String: Date]? = nil
+    /// Peer user name from packets, part of merge identity.
+    var peerUser: String? = nil
+
+    var allAddresses: [String] {
+        var seen = Set<String>(); var out: [String] = []
+        for a in [address] + (extraAddresses ?? []) where !a.isEmpty && seen.insert(a).inserted { out.append(a) }
+        return out
+    }
+    /// LAN (WiFi) addresses first, then TS/other.
+    var preferredAddresses: [String] {
+        allAddresses.sorted { Self.isLAN($0) && !Self.isLAN($1) }
+    }
+    static func isLAN(_ a: String) -> Bool {
+        let p = a.split(separator: ".").compactMap { Int($0) }
+        guard p.count == 4 else { return false }
+        if p[0] == 192 && p[1] == 168 { return true }
+        if p[0] == 10 { return true }
+        if p[0] == 172 && (16...31).contains(p[1]) { return true }
+        return false
+    }
 
     /// Remark first, then peer nickname, then legacy nickname/address.
     var displayName: String {
@@ -39,6 +64,7 @@ struct ContactBackup: Codable {
         var remarkName: String? = nil
         var nickname: String = ""
         var isManual: Bool = true
+        var addresses: [String]? = nil
     }
     var version: Int = 1
     var exportedAt: Date = Date()

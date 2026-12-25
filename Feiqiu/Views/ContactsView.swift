@@ -20,7 +20,7 @@ struct ContactsView: View {
                                 .frame(width: 10, height: 10)
                             VStack(alignment: .leading) {
                                 Text(contact.displayName)
-                                Text(contact.address)
+                                Text(contact.allAddresses.joined(separator: " · "))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -122,12 +122,14 @@ struct EditContactView: View {
     @Environment(\.dismiss) private var dismiss
     let contact: Contact
     @State private var address: String
+    @State private var extraAddresses: String
     @State private var remark: String
     @State private var errorText: String?
 
     init(contact: Contact) {
         self.contact = contact
         _address = State(initialValue: contact.address)
+        _extraAddresses = State(initialValue: (contact.extraAddresses ?? []).joined(separator: ", "))
         _remark = State(initialValue: contact.remarkName ?? "")
     }
 
@@ -143,6 +145,12 @@ struct EditContactView: View {
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
                 }
+                Section("其他地址（同一台机器的 TS/WiFi，逗号分隔）") {
+                    TextField("如 100.x.x.x, 192.168.x.x", text: $extraAddresses)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                }
                 if let errorText {
                     Text(errorText).font(.footnote).foregroundStyle(.red)
                 }
@@ -151,7 +159,8 @@ struct EditContactView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        if store.editContact(contact, newAddress: address, remark: remark) {
+                        if store.editContact(contact, newAddress: address, remark: remark,
+                                             extraAddresses: extraAddresses) {
                             dismiss()
                         } else {
                             errorText = "保存失败：该 IP/域名已存在于联系人列表"
