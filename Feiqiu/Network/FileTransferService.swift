@@ -31,7 +31,7 @@ final class FileTransferService {
     private let queue = DispatchQueue(label: "feiqiu.filetcp")
     private var offers: [String: Offer] = [:]          // "packetNo-fileID"
     private var serveConnections: [UUID: NWConnection] = [:]
-    private var downloads: [UUID: NWConnection] = [:]
+    private var downloadSockets: [UUID: Int32] = [:]
     private let lock = NSLock()
 
     private static func key(packetNo: UInt32, fileID: UInt32) -> String {
@@ -330,146 +330,119 @@ final class FileTransferService {
 
     // MARK: - Download (pull a peer's file)
 
-    /// Pull `fileID` from the SENDMSG numbered `packetNo` at `host`.
-    /// Progress/completion are called on the service queue.
+    /// Pull via a plain BSD TCP socket, same routing path as the UDP
+    /// listener socket. NWConnection downloads timed out to some peers
+    /// (X1) while UDP/BSD traffic to the same host worked, so the
+    /// download now uses the socket path that is proven to route.
     func download(host: String, packetNo: UInt32, fileID: UInt32,
                   user: String, hostName: String,
                   to destination: URL, expectedSize: Int64,
                   messageID: UUID,
                   progress: @escaping (Double) -> Void,
                   completion: @escaping (String?) -> Void) {
-        let connection = NWConnection(
-            host: NWEndpoint.Host(host),
-            port: NWEndpoint.Port(rawValue: IPMSG.port) ?? 2425,
-            using: .tcp
-        )
-        lock.lock()
-        downloads[messageID] = connection
-        lock.unlock()
-
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
-        guard let handle = try? FileHandle(forWritingTo: destination) else {
-            finishDownload(messageID)
-            completion("无法创建接收文件")
-            return
-        }
-
-        var received: Int64 = 0
-        var finished = false
-        var lastProgressLog: Int64 = 0
-        onLog?("文件下载连接中 to=\(host):\(IPMSG.port) packet=\(packetNo) fileID=\(fileID) 期望=\(expectedSize) 字节")
-        // Connect timeout: NWConnection can sit in .waiting forever
-        // (e.g. route/local-network issue) with no error callback.
-        self.queue.asyncAfter(deadline: .now() + 15) {
-            if !finished && received == 0 {
-                finish("连接/首字节超时（15 秒无数据，received=0）。请检查 Windows 防火墙是否放行飞秋/TCP 2425 入站")
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.onLog?("文件下载连接中(BSD) to=\(host):\(IPMSG.port) packet=\(packetNo) fileID=\(fileID) 期望=\(expectedSize) 字节")
+            FileManager.default.createFile(atPath: destination.path, contents: nil)
+            guard let handle = try? FileHandle(forWritingTo: destination) else {
+                completion("无法创建接收文件"); return
             }
-        }
-        func finish(_ errorText: String?) {
-            guard !finished else { return }
-            finished = true
-            if let errorText {
-                self.onLog?("文件下载失败 to=\(host) received=\(received)/\(expectedSize)：\(errorText)")
-            } else {
-                self.onLog?("文件下载完成 to=\(host) received=\(received)/\(expectedSize) 字节")
+            var received: Int64 = 0
+            func finish(_ errorText: String?) {
+                if let errorText {
+                    self.onLog?("文件下载失败 to=\(host) received=\(received)/\(expectedSize)：\(errorText)")
+                } else {
+                    self.onLog?("文件下载完成 to=\(host) received=\(received)/\(expectedSize) 字节")
+                }
+                try? handle.close()
+                self.lock.lock(); let fd = self.downloadSockets.removeValue(forKey: messageID); self.lock.unlock()
+                if let fd { close(fd) }
+                completion(errorText)
             }
-            try? handle.close()
-            connection.cancel()
-            finishDownload(messageID)
-            completion(errorText)
-        }
-
-        var receiveNext: (() -> Void)?
-        receiveNext = {
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) {
-                data, _, isComplete, error in
-                if let data, !data.isEmpty {
-                    do {
-                        try handle.write(contentsOf: data)
-                    } catch {
-                        finish("写入失败：\(error)")
-                        return
-                    }
-                    received += Int64(data.count)
-                    if received - lastProgressLog >= 1024 * 1024 {
-                        lastProgressLog = received
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { finish("socket 创建失败 errno=\(errno)"); return }
+            self.lock.lock(); self.downloadSockets[messageID] = fd; self.lock.unlock()
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = IPMSG.port.bigEndian
+            guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
+                finish("目标地址无效 \(host)"); return
+            }
+            // Non-blocking connect with 10s select timeout for diagnosis.
+            let flags = fcntl(fd, F_GETFL, 0)
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if rc != 0 && errno != EINPROGRESS {
+                finish("连接失败 errno=\(errno) \(String(cString: strerror(errno)))。请检查 Windows 防火墙是否放行飞秋/TCP 2425 入站"); return
+            }
+            if rc != 0 {
+                var wfds = fd_set(); __darwin_fd_set(Int32(fd), &wfds)
+                var tv = timeval(tv_sec: 10, tv_usec: 0)
+                let sel = select(fd + 1, nil, &wfds, nil, &tv)
+                if sel <= 0 {
+                    finish("连接超时(10秒) to=\(host):2425，UDP 能通但 TCP 不通多为对方防火墙拦 TCP 2425 入站或飞秋未监听"); return
+                }
+                var err: Int32 = 0; var len = socklen_t(MemoryLayout<Int32>.size)
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len)
+                if err != 0 {
+                    finish("连接失败 errno=\(err) \(String(cString: strerror(err)))。请检查 Windows 防火墙是否放行飞秋/TCP 2425 入站"); return
+                }
+            }
+            _ = fcntl(fd, F_SETFL, flags)
+            var local = sockaddr_in(); var llen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            withUnsafeMutablePointer(to: &local) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &llen) }
+            }
+            self.onLog?("文件下载 TCP 已连接(BSD) to=\(host):2425 本地端口=\(UInt16(bigEndian: local.sin_port))")
+            var tv2 = timeval(tv_sec: 30, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv2, socklen_t(MemoryLayout<timeval>.size))
+            let extra = String(format: "%x:%x:%x:", packetNo, fileID, 0)
+            let request = IPMSGPacket(packetNo: PacketNo.next(), user: user, host: hostName,
+                                      command: IPMSG.getFileData, extra: Data(extra.utf8) + Data([0]))
+            let raw = request.serialized()
+            self.onLog?("发送 GETFILEDATA to=\(host) packet=\(packetNo) fileID=\(fileID) extra=\(extra) user=\(user) host=\(hostName) hex=\(raw.map { String(format: "%02x", $0) }.joined())")
+            let sent = raw.withUnsafeBytes { send(fd, $0.baseAddress, raw.count, 0) }
+            guard sent == raw.count else { finish("请求发送失败 errno=\(errno)"); return }
+            var buf = [UInt8](repeating: 0, count: 256 * 1024)
+            var lastLog: Int64 = 0
+            while true {
+                let n = recv(fd, &buf, buf.count, 0)
+                if n > 0 {
+                    do { try handle.write(contentsOf: Data(buf[0..<n])) }
+                    catch { finish("写入失败：\(error)"); return }
+                    received += Int64(n)
+                    if received - lastLog >= 1024 * 1024 {
+                        lastLog = received
                         self.onLog?("文件下载进度 received=\(received)/\(expectedSize)")
                     }
-                    let snapshot = received
-                    self.queue.asyncAfter(deadline: .now() + 30) {
-                        if !finished && received == snapshot && received < expectedSize {
-                            finish("接收停滞超时（30 秒无新数据，received=\(received)/\(expectedSize)）")
-                        }
-                    }
-                    if expectedSize > 0 {
-                        progress(min(1, Double(received) / Double(expectedSize)))
-                    }
-                    if expectedSize > 0 && received >= expectedSize {
-                        finish(nil)
-                        return
-                    }
-                }
-                if let error {
-                    finish("接收中断：\(error)")
+                    if expectedSize > 0 { progress(min(1, Double(received) / Double(expectedSize))) }
+                    if expectedSize > 0 && received >= expectedSize { finish(nil); return }
+                } else if n == 0 {
+                    if expectedSize == 0 || received >= expectedSize { finish(nil) }
+                    else { finish("对方提前断开（\(received)/\(expectedSize) 字节）") }
                     return
-                }
-                if isComplete {
-                    if expectedSize == 0 || received >= expectedSize {
-                        finish(nil)
+                } else {
+                    if errno == EAGAIN || errno == EWOULDBLOCK {
+                        finish("接收超时（30 秒无数据，received=\(received)/\(expectedSize)）")
                     } else {
-                        finish("对方提前断开（\(received)/\(expectedSize) 字节）")
+                        finish("接收中断 errno=\(errno) \(String(cString: strerror(errno))) received=\(received)/\(expectedSize)")
                     }
                     return
                 }
-                receiveNext?()
             }
         }
-
-        connection.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            switch state {
-            case .waiting(let error):
-                self.onLog?("文件下载等待连接 to=\(host)：\(error)")
-            case .preparing:
-                self.onLog?("文件下载准备连接 to=\(host)")
-            case .ready:
-                self.onLog?("文件下载 TCP 已连接 to=\(host):\(IPMSG.port)")
-                let extra = String(format: "%x:%x:%x:", packetNo, fileID, 0)
-                let request = IPMSGPacket(
-                    packetNo: PacketNo.next(), user: user, host: hostName,
-                    command: IPMSG.getFileData, extra: Data(extra.utf8) + Data([0])
-                )
-                let raw = request.serialized()
-                self.onLog?("发送 GETFILEDATA to=\(host) packet=\(packetNo) fileID=\(fileID) extra=\(extra) user=\(user) host=\(hostName) hex=\(raw.map { String(format: "%02x", $0) }.joined())")
-                connection.send(content: raw,
-                                completion: .contentProcessed { error in
-                    if let error {
-                        finish("请求发送失败：\(error)")
-                        return
-                    }
-                    receiveNext?()
-                })
-            case .failed(let error):
-                finish("连接失败：\(error)。请检查 Windows 防火墙是否放行飞秋/TCP 2425 入站")
-            case .cancelled:
-                finish("已取消")
-            default:
-                break
-            }
-        }
-        connection.start(queue: queue)
     }
 
     func cancelDownload(messageID: UUID) {
         lock.lock()
-        let connection = downloads.removeValue(forKey: messageID)
+        let fd = downloadSockets.removeValue(forKey: messageID)
         lock.unlock()
-        connection?.cancel()
+        if let fd { shutdown(fd, SHUT_RDWR); close(fd) }
     }
 
-    private func finishDownload(_ messageID: UUID) {
-        lock.lock()
-        downloads.removeValue(forKey: messageID)
-        lock.unlock()
-    }
 }

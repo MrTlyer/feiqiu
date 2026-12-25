@@ -48,7 +48,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.4.2，开始监听")
+        log("App 启动 v0.4.3，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -240,10 +240,19 @@ final class ContactStore: ObservableObject {
     }
 
     func probe(address: String) {
+        // BR_ENTRY then ANSENTRY: some FeiQiu builds (X1) answer
+        // BR_ENTRY but do not list the sender as online until they
+        // also see an ANSENTRY presence packet from it.
         let extra = IPMSGPacket.presenceExtra(nickname: nickname)
-        let packet = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
-                                 host: hostName, command: IPMSG.brEntry, extra: extra)
-        udp.send(packet.serialized(), to: address)
+        let entry = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
+                                host: hostName, command: IPMSG.brEntry, extra: extra)
+        let entryData = entry.serialized()
+        udp.send(entryData, to: address)
+        let ans = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
+                              host: hostName, command: IPMSG.ansEntry, extra: extra)
+        let ansData = ans.serialized()
+        udp.send(ansData, to: address)
+        log("上线宣告包 to=\(address) BR_ENTRY \(entryData.count)字节 ANSENTRY \(ansData.count)字节 user=\(userName) host=\(hostName) nick=\(nickname)")
     }
 
     func send(text: String, to contact: Contact) {
