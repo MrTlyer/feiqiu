@@ -46,7 +46,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.3.8，开始监听")
+        log("App 启动 v0.3.9，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -142,6 +142,51 @@ final class ContactStore: ObservableObject {
         probe(address: trimmed)
         resolve(trimmed)
         persist()
+    }
+
+    /// Export all added contacts as JSON backup data.
+    func exportContactsData() -> Data? {
+        let entries = contacts.map {
+            ContactBackup.Entry(address: $0.address,
+                                remarkName: $0.remarkName,
+                                nickname: $0.peerNickname.isEmpty ? $0.nickname : $0.peerNickname,
+                                isManual: $0.isManual)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try? encoder.encode(ContactBackup(contacts: entries))
+        log("导出联系人备份：\(entries.count) 个")
+        return data
+    }
+
+    /// Import a contacts backup, merging by address; imported remark
+    /// wins, existing contacts not in the backup are kept.
+    @discardableResult
+    func importContactsData(_ data: Data) -> Int {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let backup = try? decoder.decode(ContactBackup.self, from: data) else {
+            log("导入联系人备份失败：文件格式不正确")
+            return 0
+        }
+        var imported = 0
+        for entry in backup.contacts {
+            let address = entry.address.trimmingCharacters(in: .whitespaces)
+            guard !address.isEmpty else { continue }
+            suppressedAddresses.remove(address)
+            let remark = entry.remarkName?.trimmingCharacters(in: .whitespaces)
+            upsert(Contact(address: address,
+                           nickname: (remark?.isEmpty == false) ? remark! : (entry.nickname.isEmpty ? address : entry.nickname),
+                           remarkName: (remark?.isEmpty == false) ? remark : nil,
+                           isManual: true))
+            probe(address: address)
+            resolve(address)
+            imported += 1
+        }
+        persist()
+        log("导入联系人备份：\(imported) 个，当前共 \(contacts.count) 个")
+        return imported
     }
 
     /// Swipe-delete a contact (manual or discovered). Its chat history is

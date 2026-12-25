@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContactsView: View {
     @EnvironmentObject private var store: ContactStore
@@ -108,6 +109,10 @@ struct AddContactView: View {
 struct SettingsView: View {
     @EnvironmentObject private var store: ContactStore
     @Environment(\.dismiss) private var dismiss
+    @State private var showingExporter = false
+    @State private var showingImporter = false
+    @State private var exportDocument = ContactsBackupDocument()
+    @State private var importResult: String?
 
     var body: some View {
         NavigationStack {
@@ -115,10 +120,42 @@ struct SettingsView: View {
                 Section("我的昵称") {
                     TextField("昵称", text: $store.nickname)
                 }
+                Section("联系人备份") {
+                    Button("导出全部联系人") {
+                        if let data = store.exportContactsData() {
+                            exportDocument = ContactsBackupDocument(data: data)
+                            showingExporter = true
+                        }
+                    }
+                    Button("导入联系人备份") { showingImporter = true }
+                    if let importResult {
+                        Text(importResult).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
                 Section {
                     Text("App 在后台时收不到新消息，打开 App 后接收。这是无服务器方案的固有边界。左滑联系人可删除（聊天记录一并删除，已接收的文件保留在「文件」App 里）；删除后扫描不会再带回，对方发消息或手动重新添加则恢复。文件是拉取模型：发送后保持 App 前台等对方接收；Tailscale 场景下发文件还需 Loon 的 peer-passthrough-ports 放行 TCP 2425。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+            }
+            .fileExporter(isPresented: $showingExporter,
+                          document: exportDocument,
+                          contentType: .json,
+                          defaultFilename: "feiqiu-contacts-backup.json") { _ in }
+            .fileImporter(isPresented: $showingImporter,
+                          allowedContentTypes: [.json]) { result in
+                switch result {
+                case .success(let url):
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    if let data = try? Data(contentsOf: url) {
+                        let count = store.importContactsData(data)
+                        importResult = count > 0 ? "已导入 \(count) 个联系人" : "导入失败：文件格式不正确"
+                    } else {
+                        importResult = "导入失败：无法读取文件"
+                    }
+                case .failure:
+                    importResult = "导入已取消或失败"
                 }
             }
             .navigationTitle("设置")
@@ -169,5 +206,19 @@ struct DebugLogView: View {
                 }
             }
         }
+    }
+}
+
+
+/// JSON contacts backup for fileExporter/fileImporter.
+struct ContactsBackupDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    var data: Data
+    init(data: Data = Data()) { self.data = data }
+    init(configuration: ReadConfiguration) throws {
+        data = configuration.file.regularFileContents ?? Data()
+    }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
     }
 }

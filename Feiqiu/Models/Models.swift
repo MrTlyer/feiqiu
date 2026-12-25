@@ -32,6 +32,19 @@ struct Contact: Identifiable, Hashable, Codable {
     }
 }
 
+/// Export/import backup of added contacts (address, remark, type).
+struct ContactBackup: Codable {
+    struct Entry: Codable {
+        var address: String
+        var remarkName: String? = nil
+        var nickname: String = ""
+        var isManual: Bool = true
+    }
+    var version: Int = 1
+    var exportedAt: Date = Date()
+    var contacts: [Entry] = []
+}
+
 /// Lifecycle of a file message. Raw values are persisted, keep stable.
 enum FileState: String, Codable {
     case offered      // outgoing: announced, waiting for peer to pull
