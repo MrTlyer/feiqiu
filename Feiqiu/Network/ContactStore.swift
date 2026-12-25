@@ -48,7 +48,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.4.6，开始监听")
+        log("App 启动 v0.4.7，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -252,10 +252,30 @@ final class ContactStore: ObservableObject {
     /// the phone as online; without this Windows FeiQiu does not
     /// know the phone is online and ignores its messages/files
     /// until Windows sends something first ("activation").
+    private var probeStep = 0
+
     private func announceOnline() {
         guard !contacts.isEmpty else { return }
+        probeStep += 1
         for contact in contacts {
-            probe(address: contact.resolvedAddress ?? contact.address)
+            let address = contact.resolvedAddress ?? contact.address
+            if contact.isOnline {
+                probe(address: address)
+            } else {
+                // Offline peer may ignore BR_ENTRY (mi-WiFi only came
+                // back after restarting Windows FeiQiu); rotate probe
+                // types so one of them wakes it up.
+                let types: [(UInt32, String)] = [(IPMSG.brEntry, "BR_ENTRY"),
+                                                 (IPMSG.ansEntry, "ANSENTRY"),
+                                                 (0, "NOOPERATION")]
+                let (cmd, name) = types[probeStep % types.count]
+                let extra = cmd == 0 ? Data() : IPMSGPacket.presenceExtra(nickname: nickname)
+                let pkt = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
+                                      host: hostName, command: cmd, extra: extra)
+                udp.send(pkt.serialized(), to: address)
+                log("离线探测 \(name) -> \(contact.displayName) (\(address)) 第\(probeStep)轮")
+                probe(address: address)
+            }
         }
         log("上线宣告 BR_ENTRY -> \(contacts.count) 个联系人")
     }
@@ -574,6 +594,14 @@ final class ContactStore: ObservableObject {
     private func handle(_ packet: IPMSGPacket, from rawAddress: String,
                         reply: @escaping (Data) -> Void) {
         let address = canonicalAddress(for: rawAddress)
+        // Any packet from a known contact proves it is online,
+        // whatever the command (except BR_EXIT).
+        if packet.mode != IPMSG.brExit,
+           let idx = contacts.firstIndex(where: { $0.address == address }),
+           !contacts[idx].isOnline {
+            contacts[idx].lastSeen = Date()
+            log("联系人上线 \(contacts[idx].displayName) (\(rawAddress)) cmd=0x\(String(packet.mode, radix: 16))")
+        }
         if address != rawAddress {
             log("入站 IP \(rawAddress) 匹配手动联系人 \(address)")
         }
