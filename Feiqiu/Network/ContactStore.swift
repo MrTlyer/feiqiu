@@ -25,7 +25,10 @@ final class ContactStore: ObservableObject {
     private var presenceTimer: Task<Void, Never>?
 
     private var userName: String { "feiqiu-ios" }  // NSUserName() is macOS-only
-    private var hostName: String { ProcessInfo.processInfo.hostName }
+    /// Stable identity: ProcessInfo.hostName can vary (name.local vs IP),
+    /// and some Feiqiu builds validate GETFILEDATA user/host against the
+    /// identity recorded at BR_ENTRY, disconnecting on mismatch.
+    private var hostName: String { "feiqiu-iphone" }
 
     func start() {
         guard !started else { return }
@@ -46,7 +49,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.4.0，开始监听")
+        log("App 启动 v0.4.1，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()

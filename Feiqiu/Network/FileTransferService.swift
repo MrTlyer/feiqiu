@@ -439,8 +439,9 @@ final class FileTransferService {
                     packetNo: PacketNo.next(), user: user, host: hostName,
                     command: IPMSG.getFileData, extra: Data(extra.utf8) + Data([0])
                 )
-                self.onLog?("发送 GETFILEDATA to=\(host) packet=\(packetNo) fileID=\(fileID) extra=\(extra)")
-                connection.send(content: request.serialized(),
+                let raw = request.serialized()
+                self.onLog?("发送 GETFILEDATA to=\(host) packet=\(packetNo) fileID=\(fileID) extra=\(extra) user=\(user) host=\(hostName) hex=\(raw.map { String(format: "%02x", $0) }.joined())")
+                connection.send(content: raw,
                                 completion: .contentProcessed { error in
                     if let error {
                         finish("请求发送失败：\(error)")
