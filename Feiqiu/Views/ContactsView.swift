@@ -46,6 +46,24 @@ struct ContactsView: View {
                 }
             }
             .navigationTitle("飞秋")
+            .safeAreaInset(edge: .bottom) {
+                HStack(spacing: 6) {
+                    Text("飞秋 v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")")
+                    Link(destination: URL(string: "https://github.com/MrTlyer/feiqiu")!) {
+                        Image("GitHubMark")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 18, height: 18)
+                    }
+                    .accessibilityLabel("GitHub 项目")
+                }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity)
+                .background(.bar)
+            }
+
             .navigationDestination(for: Contact.self) { contact in
                 ChatView(contact: contact)
             }
