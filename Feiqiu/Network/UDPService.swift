@@ -5,7 +5,7 @@ import Darwin
 /// UDP 2425 listener + unicast sender, single BSD socket bound to 2425.
 ///
 /// NWListener UDP was unreliable here: inbound connections arrived with
-/// an ephemeral local endpoint (e.g. 192.168.3.176:50940 instead of
+/// an ephemeral local endpoint (e.g. 192.168.x.x:50940 instead of
 /// :2425) and datagrams were never delivered to receiveMessage on LAN
 /// direct connections, so no packets were received and no ANSENTRY /
 /// RECVMSG replies went out. A plain BSD socket bound to 2425 receives

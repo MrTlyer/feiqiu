@@ -25,6 +25,31 @@ struct Contact: Identifiable, Hashable, Codable {
     var addressSeen: [String: Date]? = nil
     /// Peer user name from packets, part of merge identity.
     var peerUser: String? = nil
+    /// Address of the most recent real traffic (sent message/file
+    /// notify, or received message/delivery receipt). Presence
+    /// replies alone do not set it: both TS and WiFi answer those,
+    /// so they would make the displayed route flap. Optional so
+    /// contacts persisted before v0.4.9 still decode.
+    var activeRouteAddress: String? = nil
+
+    /// Route shown in the chat title: last real-traffic address,
+    /// else the most recently seen address, else preferred.
+    var currentRouteAddress: String {
+        if let activeRouteAddress, !activeRouteAddress.isEmpty { return activeRouteAddress }
+        if let latest = addressSeen?.max(by: { $0.value < $1.value })?.key { return latest }
+        return preferredAddresses.first ?? address
+    }
+    static func routeType(_ a: String) -> String {
+        if isLAN(a) { return "WiFi" }
+        let p = a.split(separator: ".").compactMap { Int($0) }
+        if p.count == 4, p[0] == 100, (64...127).contains(p[1]) { return "TS" }
+        return "直连"
+    }
+    /// Chat title: name + current route IP and type, e.g.
+    /// "X1 · 192.168.x.x WiFi" / "X1 · 100.x.x.x TS".
+    var chatTitle: String {
+        "\(displayName) · \(currentRouteAddress) \(Self.routeType(currentRouteAddress))"
+    }
 
     var allAddresses: [String] {
         var seen = Set<String>(); var out: [String] = []

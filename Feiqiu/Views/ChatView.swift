@@ -7,6 +7,13 @@ struct ChatView: View {
     @State private var draft = ""
     @State private var showingFilePicker = false
 
+    /// Live contact from the store (the passed-in value is a
+    /// snapshot), so the title route updates as traffic switches
+    /// between TS and WiFi while the chat is open.
+    private var liveContact: Contact {
+        store.contacts.first(where: { $0.address == contact.address }) ?? contact
+    }
+
     var body: some View {
         VStack {
             ScrollViewReader { proxy in
@@ -44,7 +51,7 @@ struct ChatView: View {
             }
             .padding()
         }
-        .navigationTitle(contact.displayName)
+        .navigationTitle(liveContact.chatTitle)
         .navigationBarTitleDisplayMode(.inline)
         .fileImporter(isPresented: $showingFilePicker,
                       allowedContentTypes: [.item],

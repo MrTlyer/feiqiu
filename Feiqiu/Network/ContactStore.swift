@@ -50,7 +50,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.4.8，开始监听")
+        log("App 启动 v0.4.9，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -112,6 +112,16 @@ final class ContactStore: ObservableObject {
     }
     private func preferredTarget(of contact: Contact) -> String {
         resolved(contact.preferredAddresses.first ?? contact.address, of: contact)
+    }
+
+    /// Record the address real traffic just used, so the chat title
+    /// shows the current route (TS vs WiFi) and updates on switch.
+    private func noteRoute(contactAddress: String, route: String) {
+        guard let idx = contacts.firstIndex(where: { $0.address == contactAddress }) else { return }
+        if contacts[idx].activeRouteAddress != route {
+            contacts[idx].activeRouteAddress = route
+            log("聊天路由 \(contacts[idx].displayName) -> \(route)（\(Contact.routeType(route))）")
+        }
     }
 
     private func resolveManualContacts() {
@@ -372,6 +382,7 @@ final class ContactStore: ObservableObject {
         let contact = contacts.first(where: { $0.address == message.contactAddress })
         let dest = target ?? contact.map { preferredTarget(of: $0) } ?? message.contactAddress
         textTriedAddresses[messageID, default: []].insert(dest)
+        if let contact { noteRoute(contactAddress: contact.address, route: dest) }
         if let contact, contact.allAddresses.count > 1 {
             log("消息发送路由 to=\(dest)（优先WiFi，失败切TS）")
         }
@@ -493,6 +504,7 @@ final class ContactStore: ObservableObject {
         probe(address: target)
         let sendNotify: (String, String) -> Void = { [weak self] label, dest in
             guard let self else { return }
+            self.noteRoute(contactAddress: contact.address, route: dest)
             self.udp.sendFromBoundPort(notifyData, to: dest,
                                        keepAliveSeconds: 180) { errorText in
                 Task { @MainActor in
@@ -663,6 +675,11 @@ final class ContactStore: ObservableObject {
         }
         if address != rawAddress {
             log("入站 IP \(rawAddress) 匹配手动联系人 \(address)")
+        }
+        // Real traffic (message/file notify, delivery receipt) pins
+        // the displayed route; presence replies do not.
+        if packet.mode == IPMSG.sendMsg || packet.mode == IPMSG.recvMsg {
+            noteRoute(contactAddress: address, route: rawAddress)
         }
         switch packet.mode {
         case IPMSG.brEntry:
