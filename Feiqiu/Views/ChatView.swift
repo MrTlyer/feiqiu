@@ -29,9 +29,10 @@ struct ChatView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(store.messages(for: contact)) { message in
-                            MessageBubble(message: message, copyAllText: copyAllText) { quoted in
-                                draft = "回复「\(quoted)」："
-                            }
+                            MessageBubble(message: message, copyAllText: copyAllText,
+                                          onReply: { quoted in
+                                              draft = "回复「\(quoted)」："
+                                          })
                                 .id(message.id)
                         }
                     }
@@ -342,11 +343,11 @@ struct BubbleTextView: UIViewRepresentable {
         }
 
         func textView(_ textView: UITextView,
-                      editMenuForTextInRange range: NSRange,
+                      editMenuForTextIn range: NSRange,
                       suggestedActions: [UIMenuElement]) -> UIMenu? {
             let full = NSRange(location: 0, length: (textView.text as NSString).length)
             // Short message: long-press defaults to all selected.
-            if !expandedOnce, full.length <= 80, range != full {
+            if !expandedOnce, full.length <= 80, !NSEqualRanges(range, full) {
                 textView.selectedRange = full
                 expandedOnce = true
             }
