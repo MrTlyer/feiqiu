@@ -4,6 +4,9 @@
 已加入同一 TS 网络的 iPhone 互传消息和文件。界面简洁，两页搞定
 （联系人 + 聊天）。
 
+Windows 版飞秋官网下载：[http://www.feiq18.com/](http://www.feiq18.com/)
+（官网唯一网站，2013 正式版）。
+
 需求与关键约束见 [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)。
 协议探针见 [tools/feiq_probe.py](tools/feiq_probe.py)。
 
