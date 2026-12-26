@@ -76,6 +76,7 @@ struct MessageBubble: View {
     @EnvironmentObject private var store: ContactStore
     let message: ChatMessage
     var copyAllText: String = ""
+    @State private var showingSelectable = false
 
     var body: some View {
         HStack {
@@ -85,7 +86,6 @@ struct MessageBubble: View {
                     fileContent
                 } else {
                     Text(message.text)
-                        .textSelection(.enabled)
                         .padding(10)
                         .background(message.isOutgoing ? Color.blue : Color.gray.opacity(0.2))
                         .foregroundStyle(message.isOutgoing ? Color.white : Color.primary)
@@ -106,6 +106,9 @@ struct MessageBubble: View {
                 }
             }
             if !message.isOutgoing { Spacer() }
+        }
+        .sheet(isPresented: $showingSelectable) {
+            SelectableTextSheet(text: message.isFile ? (message.fileName ?? "") : message.text)
         }
     }
 
@@ -168,6 +171,11 @@ struct MessageBubble: View {
     @ViewBuilder
     private var copyMenu: some View {
         Button {
+            showingSelectable = true
+        } label: {
+            Label("选择文本", systemImage: "text.cursor")
+        }
+        Button {
             UIPasteboard.general.string = message.isFile ? (message.fileName ?? "") : message.text
         } label: {
             Label(message.isFile ? "复制文件名" : "复制", systemImage: "doc.on.doc")
@@ -207,5 +215,48 @@ struct MessageBubble: View {
         case .cancelled: return "已取消"
         case nil: return ""
         }
+    }
+}
+
+
+/// Read-only selectable text (UITextView) so the user can drag-select
+/// part of a message and copy it; SwiftUI textSelection conflicts
+/// with the bubble contextMenu long-press.
+struct SelectableTextSheet: View {
+    let text: String
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            SelectableTextView(text: text)
+                .padding()
+                .navigationTitle("选择文本")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("完成") { dismiss() }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("复制全部") { UIPasteboard.general.string = text }
+                    }
+                }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+struct SelectableTextView: UIViewRepresentable {
+    let text: String
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isScrollEnabled = true
+        tv.font = .preferredFont(forTextStyle: .body)
+        tv.backgroundColor = .clear
+        tv.text = text
+        return tv
+    }
+    func updateUIView(_ tv: UITextView, context: Context) {
+        if tv.text != text { tv.text = text }
     }
 }
