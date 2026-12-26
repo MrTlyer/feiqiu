@@ -29,7 +29,9 @@ struct ChatView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(store.messages(for: contact)) { message in
-                            MessageBubble(message: message, copyAllText: copyAllText)
+                            MessageBubble(message: message, copyAllText: copyAllText) { quoted in
+                                draft = "回复「\(quoted)」："
+                            }
                                 .id(message.id)
                         }
                     }
@@ -76,6 +78,7 @@ struct MessageBubble: View {
     @EnvironmentObject private var store: ContactStore
     let message: ChatMessage
     var copyAllText: String = ""
+    var onReply: (String) -> Void = { _ in }
     @State private var showingSelectable = false
 
     var body: some View {
@@ -85,12 +88,13 @@ struct MessageBubble: View {
                 if message.isFile {
                     fileContent
                 } else {
-                    Text(message.text)
+                    BubbleTextView(text: message.text,
+                                   isOutgoing: message.isOutgoing,
+                                   copyAllText: copyAllText,
+                                   onReply: onReply)
                         .padding(10)
                         .background(message.isOutgoing ? Color.blue : Color.gray.opacity(0.2))
-                        .foregroundStyle(message.isOutgoing ? Color.white : Color.primary)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .contextMenu { copyMenu }
                 }
                 if message.isOutgoing && !message.isFile {
                     HStack(spacing: 8) {
@@ -180,6 +184,21 @@ struct MessageBubble: View {
         } label: {
             Label(message.isFile ? "复制文件名" : "复制", systemImage: "doc.on.doc")
         }
+        Button {
+            onReply(message.isFile ? "[文件] \(message.fileName ?? "")" : message.text)
+        } label: {
+            Label("回复", systemImage: "arrowshape.turn.up.left")
+        }
+        if let url = message.localURL, message.isFile,
+           FileManager.default.fileExists(atPath: url.path) {
+            ShareLink(item: url) {
+                Label("分享", systemImage: "square.and.arrow.up")
+            }
+        } else {
+            ShareLink(item: message.isFile ? (message.fileName ?? "") : message.text) {
+                Label("分享", systemImage: "square.and.arrow.up")
+            }
+        }
         if !copyAllText.isEmpty {
             Button {
                 UIPasteboard.general.string = copyAllText
@@ -258,5 +277,113 @@ struct SelectableTextView: UIViewRepresentable {
     }
     func updateUIView(_ tv: UITextView, context: Context) {
         if tv.text != text { tv.text = text }
+    }
+}
+
+/// In-bubble read-only UITextView: native long-press selection with
+/// drag handles and highlighted range, like the Muse app. Short
+/// messages default to select-all on first long-press; the user can
+/// then drag the handles to shrink to a partial range (highlight
+/// follows). Edit menu: 复制 / 回复 / 选择 / 分享 / 全部复制.
+struct BubbleTextView: UIViewRepresentable {
+    let text: String
+    let isOutgoing: Bool
+    var copyAllText: String = ""
+    var onReply: (String) -> Void = { _ in }
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isScrollEnabled = false
+        tv.backgroundColor = .clear
+        tv.textContainerInset = .zero
+        tv.textContainer.lineFragmentPadding = 0
+        tv.dataDetectorTypes = []
+        tv.font = .preferredFont(forTextStyle: .body)
+        tv.delegate = context.coordinator
+        apply(to: tv)
+        return tv
+    }
+
+    func updateUIView(_ tv: UITextView, context: Context) {
+        context.coordinator.parent = self
+        if tv.text != text { apply(to: tv) }
+    }
+
+    private func apply(to tv: UITextView) {
+        tv.text = text
+        tv.textColor = isOutgoing ? .white : .label
+        // Selection highlight/handles: white tint reads on the blue
+        // outgoing bubble; system blue on the gray incoming bubble.
+        tv.tintColor = isOutgoing ? .white : .systemBlue
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView,
+                      context: Context) -> CGSize? {
+        let maxWidth = min(proposal.width ?? 280, 300)
+        let size = uiView.sizeThatFits(CGSize(width: maxWidth,
+                                              height: .greatestFiniteMagnitude))
+        return CGSize(width: ceil(size.width), height: ceil(size.height))
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: BubbleTextView
+        /// Expand-to-all happens once per selection session, so
+        /// dragging handles to a partial range afterwards sticks.
+        private var expandedOnce = false
+
+        init(parent: BubbleTextView) { self.parent = parent }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            if textView.selectedRange.length == 0 { expandedOnce = false }
+        }
+
+        func textView(_ textView: UITextView,
+                      editMenuForTextInRange range: NSRange,
+                      suggestedActions: [UIMenuElement]) -> UIMenu? {
+            let full = NSRange(location: 0, length: (textView.text as NSString).length)
+            // Short message: long-press defaults to all selected.
+            if !expandedOnce, full.length <= 80, range != full {
+                textView.selectedRange = full
+                expandedOnce = true
+            }
+            func selectedText() -> String {
+                let r = textView.selectedRange
+                guard r.length > 0 else { return textView.text }
+                return (textView.text as NSString).substring(with: r)
+            }
+            var actions: [UIMenuElement] = [
+                UIAction(title: "复制", image: UIImage(systemName: "doc.on.doc")) { _ in
+                    UIPasteboard.general.string = selectedText()
+                },
+                UIAction(title: "回复",
+                         image: UIImage(systemName: "arrowshape.turn.up.left")) { [weak self] _ in
+                    self?.parent.onReply(selectedText())
+                },
+                UIAction(title: "选择", image: UIImage(systemName: "text.cursor")) { _ in
+                    textView.selectedRange = full
+                },
+                UIAction(title: "分享",
+                         image: UIImage(systemName: "square.and.arrow.up")) { _ in
+                    let vc = UIActivityViewController(activityItems: [selectedText()],
+                                                      applicationActivities: nil)
+                    UIApplication.shared.connectedScenes
+                        .compactMap { $0 as? UIWindowScene }
+                        .flatMap { $0.windows }
+                        .first(where: { $0.isKeyWindow })?
+                        .rootViewController?.present(vc, animated: true)
+                },
+            ]
+            if !parent.copyAllText.isEmpty {
+                actions.append(UIAction(title: "全部复制",
+                                        image: UIImage(systemName: "doc.on.doc.fill")) { [weak self] _ in
+                    UIPasteboard.general.string = self?.parent.copyAllText
+                })
+            }
+            return UIMenu(children: actions)
+        }
     }
 }
