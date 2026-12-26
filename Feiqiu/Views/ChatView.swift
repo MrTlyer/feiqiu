@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct ChatView: View {
@@ -14,13 +15,21 @@ struct ChatView: View {
         store.contacts.first(where: { $0.address == contact.address }) ?? contact
     }
 
+    /// Whole conversation as plain text for 全部复制.
+    private var copyAllText: String {
+        store.messages(for: contact).map { m in
+            let who = m.isOutgoing ? "我" : liveContact.displayName
+            return m.isFile ? "\(who)：[文件] \(m.fileName ?? "")" : "\(who)：\(m.text)"
+        }.joined(separator: "\n")
+    }
+
     var body: some View {
         VStack {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(store.messages(for: contact)) { message in
-                            MessageBubble(message: message)
+                            MessageBubble(message: message, copyAllText: copyAllText)
                                 .id(message.id)
                         }
                     }
@@ -66,6 +75,7 @@ struct ChatView: View {
 struct MessageBubble: View {
     @EnvironmentObject private var store: ContactStore
     let message: ChatMessage
+    var copyAllText: String = ""
 
     var body: some View {
         HStack {
@@ -75,10 +85,12 @@ struct MessageBubble: View {
                     fileContent
                 } else {
                     Text(message.text)
+                        .textSelection(.enabled)
                         .padding(10)
                         .background(message.isOutgoing ? Color.blue : Color.gray.opacity(0.2))
                         .foregroundStyle(message.isOutgoing ? Color.white : Color.primary)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .contextMenu { copyMenu }
                 }
                 if message.isOutgoing && !message.isFile {
                     HStack(spacing: 8) {
@@ -150,6 +162,23 @@ struct MessageBubble: View {
         .padding(10)
         .background(message.isOutgoing ? Color.blue.opacity(0.15) : Color.gray.opacity(0.15))
         .clipShape(RoundedRectangle(cornerRadius: 12))
+        .contextMenu { copyMenu }
+    }
+
+    @ViewBuilder
+    private var copyMenu: some View {
+        Button {
+            UIPasteboard.general.string = message.isFile ? (message.fileName ?? "") : message.text
+        } label: {
+            Label(message.isFile ? "复制文件名" : "复制", systemImage: "doc.on.doc")
+        }
+        if !copyAllText.isEmpty {
+            Button {
+                UIPasteboard.general.string = copyAllText
+            } label: {
+                Label("全部复制", systemImage: "doc.on.doc.fill")
+            }
+        }
     }
 
     private var sendStateText: String {
