@@ -270,3 +270,154 @@ struct ImageChunk {
                           data: Data(extra[start..<end]))
     }
 }
+
+/// FeiQ "LZW!" container (SENDIMAGE code 1, large screenshots):
+/// [0:4] "LZW!", [4:8] uint32 LE uncompressed length,
+/// [8:12] uint32 LE IEEE CRC-32 of uncompressed payload,
+/// [12:] 9..12-bit circular-dictionary LZW stream
+/// (MSB-first bits per byte, LSB-first code bits).
+/// Payload is usually a raw Windows DIB. Format verified against
+/// GoIM's FeiQ 2013 implementation (Ezreal-byte/GoIM feiq_image.go).
+enum FeiQLZW {
+    static func decompress(_ src: Data) -> Data? {
+        let bytes = [UInt8](src)
+        guard bytes.count > 12,
+              bytes[0] == 0x4C, bytes[1] == 0x57, bytes[2] == 0x5A, bytes[3] == 0x21
+        else { return nil }
+        func u32le(_ i: Int) -> UInt32 {
+            UInt32(bytes[i]) | UInt32(bytes[i + 1]) << 8
+                | UInt32(bytes[i + 2]) << 16 | UInt32(bytes[i + 3]) << 24
+        }
+        let origLen = Int(u32le(4))
+        let wantCRC = u32le(8)
+        guard origLen > 0, origLen <= 64 * 1024 * 1024 else { return nil }
+        var out = [UInt8](repeating: 0, count: origLen)
+        // Dictionary entries are (offset, length) into `out`.
+        var dictOff = [Int](repeating: 0, count: 4096)
+        var dictLenArr = [Int](repeating: 0, count: 4096)
+        for i in 0..<256 { dictLenArr[i] = 1 }
+
+        var remBits = (bytes.count - 12) * 8
+        var tmpCount = 0x100
+        var tmpW = 9
+        while remBits >= tmpW {
+            if tmpCount == (1 << tmpW), tmpW < 12 { tmpW += 1 }
+            tmpCount += 1
+            remBits -= tmpW
+        }
+        let maxCodeCount = tmpCount
+
+        var bytePos = 12
+        var bitIdx = 0
+        var width = 9
+        var codeCount = 0x100
+        var dictHead = 0x100
+        var dictLen = 0
+        var outPos = 0
+
+        while outPos < origLen, codeCount < maxCodeCount {
+            var code = 0
+            for i in 0..<width {
+                guard bytePos < bytes.count else { return nil }
+                if bytes[bytePos] & (1 << UInt8(7 - bitIdx)) != 0 {
+                    code |= 1 << i
+                }
+                bitIdx += 1
+                if bitIdx == 8 { bitIdx = 0; bytePos += 1 }
+            }
+            if code <= 0xFF {
+                out[outPos] = UInt8(code)
+            } else {
+                if dictLen < 0xF00, code > dictLen + 0xFF { return nil }
+                let eOff = dictOff[code]
+                let eLen = dictLenArr[code]
+                guard eLen > 0, eOff >= 0, eOff + eLen <= origLen,
+                      outPos + eLen <= origLen else { return nil }
+                for j in 0..<eLen { out[outPos + j] = out[eOff + j] }
+            }
+            if dictLen == 0xF00 {
+                dictHead += 1
+                if dictHead >= 0x1000 { dictHead = 0x100 }
+            }
+            var slot: Int
+            if dictLen < 0xF00 {
+                slot = dictHead + dictLen
+            } else {
+                slot = dictHead - 1
+                if slot == 0xFF { slot += 0xF00 }
+            }
+            let entryLen = dictLenArr[code]
+            dictOff[slot] = outPos
+            dictLenArr[slot] = entryLen + 1
+            if dictLen < 0xF00 { dictLen += 1 }
+            outPos += entryLen
+            codeCount += 1
+            if (1 << width) == codeCount, width < 12 { width += 1 }
+        }
+        guard outPos >= origLen, crc32(out) == wantCRC else { return nil }
+        return Data(out)
+    }
+
+    private static func crc32(_ bytes: [UInt8]) -> UInt32 {
+        var table = [UInt32](repeating: 0, count: 256)
+        for i in 0..<256 {
+            var c = UInt32(i)
+            for _ in 0..<8 {
+                c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1
+            }
+            table[i] = c
+        }
+        var crc: UInt32 = 0xFFFF_FFFF
+        for b in bytes {
+            crc = table[Int((crc ^ UInt32(b)) & 0xFF)] ^ (crc >> 8)
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    /// Wrap a raw Windows DIB (BITMAPINFOHEADER...) in a BMP file
+    /// header so UIImage/QuickLook can display it. Returns nil when
+    /// the payload is not a plausible uncompressed DIB.
+    static func dibToBMP(_ dib: Data) -> Data? {
+        let b = [UInt8](dib)
+        guard b.count >= 40 else { return nil }
+        func u16le(_ i: Int) -> Int { Int(b[i]) | Int(b[i + 1]) << 8 }
+        func u32le(_ i: Int) -> Int {
+            Int(b[i]) | Int(b[i + 1]) << 8 | Int(b[i + 2]) << 16 | Int(b[i + 3]) << 24
+        }
+        let hdrSize = u32le(0)
+        let width = Int32(bitPattern: UInt32(u32le(4)))
+        let rawHeight = Int32(bitPattern: UInt32(u32le(8)))
+        let planes = u16le(12)
+        let bpp = u16le(14)
+        let compression = u32le(16)
+        let colorsUsed = u32le(32)
+        guard hdrSize >= 40, hdrSize <= b.count,
+              width >= 1, width <= 16384,
+              rawHeight != 0, abs(rawHeight) <= 16384,
+              planes == 1, [8, 24, 32].contains(bpp),
+              compression == 0 || (compression == 3 && bpp == 32)
+        else { return nil }
+        var pixelOff = hdrSize
+        if bpp == 8 {
+            let nColors = colorsUsed == 0 ? 256 : colorsUsed
+            guard nColors <= 256 else { return nil }
+            pixelOff += nColors * 4
+        } else if compression == 3, hdrSize == 40 {
+            pixelOff += 12
+        }
+        guard pixelOff <= b.count else { return nil }
+        var bmp = Data()
+        func appendU16(_ v: Int) {
+            bmp.append(UInt8(v & 0xFF)); bmp.append(UInt8((v >> 8) & 0xFF))
+        }
+        func appendU32(_ v: Int) {
+            for s in [0, 8, 16, 24] { bmp.append(UInt8((v >> s) & 0xFF)) }
+        }
+        bmp.append(contentsOf: [0x42, 0x4D]) // "BM"
+        appendU32(14 + b.count)
+        appendU16(0); appendU16(0)
+        appendU32(14 + pixelOff)
+        bmp.append(dib)
+        return bmp
+    }
+}

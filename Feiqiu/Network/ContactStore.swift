@@ -745,14 +745,16 @@ final class ContactStore: ObservableObject {
             var displayText = packet.displayText
             // Inline image placeholder: `/~#><8-hex id><B~` precedes the
             // 0xC0 chunks; don't show the raw marker as a text bubble.
-            if let marker = displayText.range(of: "/~#>"),
-               let end = displayText.range(of: "<B~", range: marker.upperBound..<displayText.endIndex) {
+            while let marker = displayText.range(of: "/~#>"),
+                  let end = displayText.range(of: "<B~", range: marker.upperBound..<displayText.endIndex) {
                 let imageID = String(displayText[marker.upperBound..<end.lowerBound])
                 log("收到图片占位标记 id=\(imageID) from=\(rawAddress)，等待分片")
                 displayText.removeSubrange(marker.lowerBound..<end.upperBound)
-                displayText = displayText.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            if attachments.isEmpty || (!displayText.isEmpty && !packet.textIsAttachmentList) {
+            displayText = displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Marker-only (or otherwise empty) messages get no text
+            // bubble; the picture bubble follows when chunks complete.
+            if !displayText.isEmpty && (attachments.isEmpty || !packet.textIsAttachmentList) {
                 log("收到消息 from=\(rawAddress) user=\(packet.user)：\(displayText)")
                 messages.append(ChatMessage(contactAddress: address, text: displayText,
                                             isOutgoing: false, delivered: true))
@@ -841,9 +843,38 @@ final class ContactStore: ObservableObject {
             data.append(part)
         }
         if data.count > chunk.total { data = Data(data.prefix(chunk.total)) }
-        let ext = chunk.code == 2 ? "jpg" : "bin"
-        if chunk.code != 2 {
-            log("图片 code=\(chunk.code) 非 JPEG（可能是 LZW! 容器），暂存为 .bin 无法直接显示 id=\(chunk.id)")
+        // code 2 = raw JPEG; code 1 = "LZW!" container holding a DIB.
+        // Sniff the magic rather than trusting the code field alone.
+        var ext = "bin"
+        if data.count > 12, data.prefix(4) == Data("LZW!".utf8) {
+            if let raw = FeiQLZW.decompress(data) {
+                log("图片 LZW 解压成功 id=\(chunk.id) \(data.count) -> \(raw.count) 字节")
+                if raw.prefix(2) == Data("BM".utf8) {
+                    data = raw; ext = "bmp"
+                } else if let bmp = FeiQLZW.dibToBMP(raw) {
+                    data = bmp; ext = "bmp"
+                } else if raw.prefix(3) == Data([0xFF, 0xD8, 0xFF]) {
+                    data = raw; ext = "jpg"
+                } else {
+                    let head = raw.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " ")
+                    log("图片 LZW 解压后非 DIB/BMP/JPEG id=\(chunk.id) head=\(head)，暂存 .bin")
+                    data = raw
+                }
+            } else {
+                let head = data.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " ")
+                log("图片 LZW 解压失败 id=\(chunk.id) code=\(chunk.code) head=\(head)，暂存 .bin")
+            }
+        } else if data.prefix(3) == Data([0xFF, 0xD8, 0xFF]) {
+            ext = "jpg"
+        } else if data.prefix(8) == Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+            ext = "png"
+        } else if data.prefix(2) == Data("BM".utf8) {
+            ext = "bmp"
+        } else if let bmp = FeiQLZW.dibToBMP(data) {
+            data = bmp; ext = "bmp"
+        } else {
+            let head = data.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " ")
+            log("图片格式未识别 id=\(chunk.id) code=\(chunk.code) head=\(head)，暂存 .bin")
         }
         let receivedDir = Self.documentsURL.appendingPathComponent("Received", isDirectory: true)
         try? FileManager.default.createDirectory(at: receivedDir, withIntermediateDirectories: true)
