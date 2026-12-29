@@ -118,7 +118,7 @@ struct MessageBubble: View {
         }
         .fullScreenCover(isPresented: $showingPreview) {
             if let url = message.localURL {
-                QuickLookPreview(url: url).ignoresSafeArea()
+                MediaPreview(url: url, isImage: message.isImageFile)
             }
         }
         .sheet(isPresented: $showingSelectable) {
@@ -448,7 +448,74 @@ extension MessageBubble {
     }
 }
 
-/// Full-screen QuickLook preview: images pinch-zoom, videos play.
+/// Full-screen preview. Images use a custom view so single/double
+/// tap exits (QuickLook's double tap only zooms and there was no
+/// obvious way out); pinch zoom and drag pan still work. Videos
+/// keep QuickLook playback, with an explicit close button.
+struct MediaPreview: View {
+    @Environment(\.dismiss) private var dismiss
+    let url: URL
+    let isImage: Bool
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if isImage, let uiImage = UIImage(contentsOfFile: url.path) {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFit()
+                    .scaleEffect(scale)
+                    .offset(offset)
+                    .gesture(
+                        MagnificationGesture()
+                            .onChanged { value in
+                                scale = min(max(lastScale * value, 1), 5)
+                            }
+                            .onEnded { _ in
+                                lastScale = scale
+                                if scale <= 1 { offset = .zero; lastOffset = .zero }
+                            }
+                    )
+                    .simultaneousGesture(
+                        DragGesture()
+                            .onChanged { value in
+                                guard scale > 1 else { return }
+                                offset = CGSize(
+                                    width: lastOffset.width + value.translation.width,
+                                    height: lastOffset.height + value.translation.height)
+                            }
+                            .onEnded { _ in lastOffset = offset }
+                    )
+                    .onTapGesture(count: 2) { dismiss() }
+                    .onTapGesture { dismiss() }
+            } else {
+                QuickLookPreview(url: url).ignoresSafeArea()
+            }
+            VStack {
+                HStack {
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .shadow(radius: 4)
+                    }
+                    .padding()
+                }
+                Spacer()
+            }
+        }
+        .statusBarHidden()
+    }
+}
+
+/// Full-screen QuickLook preview for videos (playback controls).
 struct QuickLookPreview: UIViewControllerRepresentable {
     let url: URL
     func makeCoordinator() -> Coordinator { Coordinator(url: url) }

@@ -306,9 +306,16 @@ enum FeiQLZW {
 
     private static func decompressVariant(_ src: Data, msbCode: Bool, bump: Int) -> LZWResult {
         let bytes = [UInt8](src)
+        // Magic is "LZW!" = 4C 5A 57 21 (v0.5.9 had W/Z transposed
+        // here, so every variant failed with "bad header" even
+        // though the caller's sniff matched).
         guard bytes.count > 12,
-              bytes[0] == 0x4C, bytes[1] == 0x57, bytes[2] == 0x5A, bytes[3] == 0x21
-        else { return .failure("bad header") }
+              bytes[0] == 0x4C, bytes[1] == 0x5A, bytes[2] == 0x57, bytes[3] == 0x21
+        else {
+            let magic = bytes.prefix(4).map { String(format: "%02x", $0) }
+                .joined(separator: " ")
+            return .failure("bad header magic=\(magic) count=\(bytes.count)")
+        }
         func u32le(_ i: Int) -> UInt32 {
             UInt32(bytes[i]) | UInt32(bytes[i + 1]) << 8
                 | UInt32(bytes[i + 2]) << 16 | UInt32(bytes[i + 3]) << 24
