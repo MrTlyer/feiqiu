@@ -279,33 +279,50 @@ struct ImageChunk {
 /// Payload is usually a raw Windows DIB. Format verified against
 /// GoIM's FeiQ 2013 implementation (Ezreal-byte/GoIM feiq_image.go).
 enum FeiQLZW {
-    static func decompress(_ src: Data) -> Data? {
+    /// Try the GoIM port first, then bit-order / width-bump-timing
+    /// variants; CRC-32 in the header is the arbiter. Returns the
+    /// payload plus a log line naming the variant that worked, or
+    /// nil plus every variant's concrete failure reason.
+    static func decompress(_ src: Data) -> (data: Data?, detail: String) {
+        var failures: [String] = []
+        for msbCode in [false, true] {
+            for bump in [0, -1, 1] {
+                let name = "\(msbCode ? "msb" : "lsb")/bump\(bump >= 0 ? "+" : "")\(bump)"
+                switch decompressVariant(src, msbCode: msbCode, bump: bump) {
+                case .success(let raw):
+                    return (raw, "variant=\(name)")
+                case .failure(let reason):
+                    failures.append("\(name): \(reason)")
+                }
+            }
+        }
+        return (nil, failures.joined(separator: "; "))
+    }
+
+    private enum LZWResult {
+        case success(Data)
+        case failure(String)
+    }
+
+    private static func decompressVariant(_ src: Data, msbCode: Bool, bump: Int) -> LZWResult {
         let bytes = [UInt8](src)
         guard bytes.count > 12,
               bytes[0] == 0x4C, bytes[1] == 0x57, bytes[2] == 0x5A, bytes[3] == 0x21
-        else { return nil }
+        else { return .failure("bad header") }
         func u32le(_ i: Int) -> UInt32 {
             UInt32(bytes[i]) | UInt32(bytes[i + 1]) << 8
                 | UInt32(bytes[i + 2]) << 16 | UInt32(bytes[i + 3]) << 24
         }
         let origLen = Int(u32le(4))
         let wantCRC = u32le(8)
-        guard origLen > 0, origLen <= 64 * 1024 * 1024 else { return nil }
+        guard origLen > 0, origLen <= 64 * 1024 * 1024 else {
+            return .failure("origLen=\(origLen) out of range")
+        }
         var out = [UInt8](repeating: 0, count: origLen)
         // Dictionary entries are (offset, length) into `out`.
         var dictOff = [Int](repeating: 0, count: 4096)
         var dictLenArr = [Int](repeating: 0, count: 4096)
         for i in 0..<256 { dictLenArr[i] = 1 }
-
-        var remBits = (bytes.count - 12) * 8
-        var tmpCount = 0x100
-        var tmpW = 9
-        while remBits >= tmpW {
-            if tmpCount == (1 << tmpW), tmpW < 12 { tmpW += 1 }
-            tmpCount += 1
-            remBits -= tmpW
-        }
-        let maxCodeCount = tmpCount
 
         var bytePos = 12
         var bitIdx = 0
@@ -314,25 +331,33 @@ enum FeiQLZW {
         var dictHead = 0x100
         var dictLen = 0
         var outPos = 0
+        var codes = 0
 
-        while outPos < origLen, codeCount < maxCodeCount {
+        while outPos < origLen {
             var code = 0
             for i in 0..<width {
-                guard bytePos < bytes.count else { return nil }
+                guard bytePos < bytes.count else {
+                    return .failure("truncated codes=\(codes) outPos=\(outPos)/\(origLen)")
+                }
                 if bytes[bytePos] & (1 << UInt8(7 - bitIdx)) != 0 {
-                    code |= 1 << i
+                    code |= 1 << (msbCode ? width - 1 - i : i)
                 }
                 bitIdx += 1
                 if bitIdx == 8 { bitIdx = 0; bytePos += 1 }
             }
+            codes += 1
             if code <= 0xFF {
                 out[outPos] = UInt8(code)
             } else {
-                if dictLen < 0xF00, code > dictLen + 0xFF { return nil }
+                if dictLen < 0xF00, code > dictLen + 0xFF {
+                    return .failure("invalid code=\(code) dictLen=\(dictLen) codes=\(codes) outPos=\(outPos)")
+                }
                 let eOff = dictOff[code]
                 let eLen = dictLenArr[code]
                 guard eLen > 0, eOff >= 0, eOff + eLen <= origLen,
-                      outPos + eLen <= origLen else { return nil }
+                      outPos + eLen <= origLen else {
+                    return .failure("dict OOB code=\(code) eOff=\(eOff) eLen=\(eLen) codes=\(codes) outPos=\(outPos)/\(origLen)")
+                }
                 for j in 0..<eLen { out[outPos + j] = out[eOff + j] }
             }
             if dictLen == 0xF00 {
@@ -352,10 +377,13 @@ enum FeiQLZW {
             if dictLen < 0xF00 { dictLen += 1 }
             outPos += entryLen
             codeCount += 1
-            if (1 << width) == codeCount, width < 12 { width += 1 }
+            if width < 12, codeCount == (1 << width) + bump { width += 1 }
         }
-        guard outPos >= origLen, crc32(out) == wantCRC else { return nil }
-        return Data(out)
+        let gotCRC = crc32(out)
+        guard gotCRC == wantCRC else {
+            return .failure(String(format: "CRC got=%08x want=%08x codes=%d", gotCRC, wantCRC, codes))
+        }
+        return .success(Data(out))
     }
 
     private static func crc32(_ bytes: [UInt8]) -> UInt32 {

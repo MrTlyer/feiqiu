@@ -847,8 +847,9 @@ final class ContactStore: ObservableObject {
         // Sniff the magic rather than trusting the code field alone.
         var ext = "bin"
         if data.count > 12, data.prefix(4) == Data("LZW!".utf8) {
-            if let raw = FeiQLZW.decompress(data) {
-                log("图片 LZW 解压成功 id=\(chunk.id) \(data.count) -> \(raw.count) 字节")
+            let (rawOpt, lzwDetail) = FeiQLZW.decompress(data)
+            if let raw = rawOpt {
+                log("图片 LZW 解压成功 id=\(chunk.id) \(data.count) -> \(raw.count) 字节 \(lzwDetail)")
                 if raw.prefix(2) == Data("BM".utf8) {
                     data = raw; ext = "bmp"
                 } else if let bmp = FeiQLZW.dibToBMP(raw) {
@@ -862,7 +863,7 @@ final class ContactStore: ObservableObject {
                 }
             } else {
                 let head = data.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " ")
-                log("图片 LZW 解压失败 id=\(chunk.id) code=\(chunk.code) head=\(head)，暂存 .bin")
+                log("图片 LZW 解压失败 id=\(chunk.id) code=\(chunk.code) head=\(head) 原因：\(lzwDetail)，暂存 .bin")
             }
         } else if data.prefix(3) == Data([0xFF, 0xD8, 0xFF]) {
             ext = "jpg"
