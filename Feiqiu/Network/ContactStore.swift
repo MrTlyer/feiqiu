@@ -25,6 +25,16 @@ final class ContactStore: ObservableObject {
     private var presenceTimer: Task<Void, Never>?
     private var exitTimers: [String: Task<Void, Never>] = [:]
     private var textTriedAddresses: [UUID: Set<String>] = [:]
+    /// In-progress inline-image assemblies, keyed by sender+image id.
+    private struct ImageAssembly {
+        var total: Int
+        var chunks: Int
+        var code: Int
+        var parts: [Int: Data] = [:]
+        var startedAt = Date()
+    }
+    private var imageAssemblies: [String: ImageAssembly] = [:]
+    private var completedImageIDs: Set<String> = []
 
     private var userName: String { "feiqiu-ios" }  // NSUserName() is macOS-only
     /// Identity as in v0.3.7 (fixed "feiqiu-iphone" in v0.4.1 broke
@@ -50,7 +60,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        log("App 启动 v0.5.5，开始监听")
+        log("App 启动 v0.5.6，开始监听")
         udp.startListening()
         files.startListening()
         restoreOffers()
@@ -732,7 +742,16 @@ final class ContactStore: ObservableObject {
                            nickname: contacts.contains(where: { $0.address == address }) ? "" : packet.user,
                            hostName: packet.host, lastSeen: Date(), peerUser: packet.user))
             let attachments = packet.attachments
-            let displayText = packet.displayText
+            var displayText = packet.displayText
+            // Inline image placeholder: `/~#><8-hex id><B~` precedes the
+            // 0xC0 chunks; don't show the raw marker as a text bubble.
+            if let marker = displayText.range(of: "/~#>"),
+               let end = displayText.range(of: "<B~", range: marker.upperBound..<displayText.endIndex) {
+                let imageID = String(displayText[marker.upperBound..<end.lowerBound])
+                log("收到图片占位标记 id=\(imageID) from=\(rawAddress)，等待分片")
+                displayText.removeSubrange(marker.lowerBound..<end.upperBound)
+                displayText = displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             if attachments.isEmpty || (!displayText.isEmpty && !packet.textIsAttachmentList) {
                 log("收到消息 from=\(rawAddress) user=\(packet.user)：\(displayText)")
                 messages.append(ChatMessage(contactAddress: address, text: displayText,
@@ -759,6 +778,8 @@ final class ContactStore: ObservableObject {
                                           extra: Data("\(packet.packetNo)".utf8))
                 reply(receipt.serialized())  // source port 2425, like ANSENTRY
             }
+        case IPMSG.sendImage:
+            handleImageChunk(packet, address: address, rawAddress: rawAddress, reply: reply)
         case IPMSG.recvMsg:
             if let no = UInt32(packet.text.trimmingCharacters(in: .whitespaces)),
                let idx = messages.firstIndex(where: { $0.packetNo == no }) {
@@ -780,6 +801,68 @@ final class ContactStore: ObservableObject {
             break
         }
         persist()
+    }
+
+    /// SENDIMAGE chunk: ack every chunk with 0xC1 (`<id>|<index>#`,
+    /// source port 2425 via reply) or FeiQiu resends it repeatedly,
+    /// assemble by index, and on completion save + show as a picture.
+    private func handleImageChunk(_ packet: IPMSGPacket, address: String,
+                                  rawAddress: String, reply: (Data) -> Void) {
+        guard let chunk = ImageChunk.parse(extra: packet.extra) else {
+            let head = packet.extra.prefix(80)
+            log("图片分片解析失败 from=\(rawAddress) bytes=\(packet.extra.count) head=\(String(decoding: head, as: UTF8.self))")
+            return
+        }
+        let ack = IPMSGPacket(packetNo: PacketNo.next(), user: userName,
+                              host: hostName, command: IPMSG.imageAck,
+                              extra: Data("\(chunk.id)|\(chunk.index)#".utf8))
+        reply(ack.serialized())
+        let key = "\(address)|\(chunk.id)"
+        if completedImageIDs.contains(key) { return }
+        // Drop stale partial assemblies (>2 min).
+        imageAssemblies = imageAssemblies.filter { Date().timeIntervalSince($0.value.startedAt) < 120 }
+        var assembly = imageAssemblies[key]
+            ?? ImageAssembly(total: chunk.total, chunks: chunk.chunks, code: chunk.code)
+        let isNew = assembly.parts[chunk.index] == nil
+        assembly.parts[chunk.index] = chunk.data
+        imageAssemblies[key] = assembly
+        if isNew {
+            log("图片分片 id=\(chunk.id) \(chunk.index)/\(chunk.chunks) offset=\(chunk.offset) len=\(chunk.data.count) total=\(chunk.total) code=\(chunk.code) 已收 \(assembly.parts.count)/\(chunk.chunks)")
+        }
+        guard assembly.parts.count >= chunk.chunks else { return }
+        imageAssemblies.removeValue(forKey: key)
+        completedImageIDs.insert(key)
+        var data = Data()
+        for i in 1...chunk.chunks {
+            guard let part = assembly.parts[i] else {
+                log("图片拼装缺片 id=\(chunk.id) index=\(i)，放弃")
+                return
+            }
+            data.append(part)
+        }
+        if data.count > chunk.total { data = Data(data.prefix(chunk.total)) }
+        let ext = chunk.code == 2 ? "jpg" : "bin"
+        if chunk.code != 2 {
+            log("图片 code=\(chunk.code) 非 JPEG（可能是 LZW! 容器），暂存为 .bin 无法直接显示 id=\(chunk.id)")
+        }
+        let receivedDir = Self.documentsURL.appendingPathComponent("Received", isDirectory: true)
+        try? FileManager.default.createDirectory(at: receivedDir, withIntermediateDirectories: true)
+        let fileName = Self.uniqueFileName("图片-\(chunk.id).\(ext)", in: receivedDir)
+        do {
+            try data.write(to: receivedDir.appendingPathComponent(fileName))
+        } catch {
+            log("图片保存失败 id=\(chunk.id)：\(error.localizedDescription)")
+            return
+        }
+        log("图片接收完成 id=\(chunk.id) \(data.count) 字节 -> Received/\(fileName)")
+        suppressedAddresses.remove(address)
+        messages.append(ChatMessage(
+            contactAddress: address, text: "", isOutgoing: false,
+            delivered: true, fileName: fileName,
+            fileSize: Int64(data.count), fileState: .received,
+            localRelativePath: "Received/\(fileName)",
+            senderAddress: rawAddress
+        ))
     }
 
     private func upsert(_ contact: Contact) {

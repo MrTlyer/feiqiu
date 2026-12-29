@@ -153,6 +153,13 @@ struct ChatMessage: Identifiable, Hashable, Codable {
 
     var isFile: Bool { fileName != nil }
 
+    /// Inline image received via SENDIMAGE chunks (shown as picture).
+    var isImageFile: Bool {
+        guard let fileName else { return false }
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        return ["jpg", "jpeg", "png", "gif", "bmp"].contains(ext)
+    }
+
     var localURL: URL? {
         guard let localRelativePath else { return nil }
         return FileManager.default

@@ -120,6 +120,14 @@ struct MessageBubble: View {
     @ViewBuilder
     private var fileContent: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if message.isImageFile, let url = message.localURL,
+               let uiImage = UIImage(contentsOfFile: url.path) {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 220, maxHeight: 220)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
             HStack(spacing: 8) {
                 Image(systemName: "doc.fill")
                     .foregroundStyle(.secondary)

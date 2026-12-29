@@ -17,6 +17,10 @@ enum IPMSG {
     /// UDP: receiver discards the attachment offer. Extra = packetID (hex).
     static let releaseFiles: UInt32 = 0x61
     static let getDirFiles: UInt32 = 0x62
+    /// UDP: inline (pasted) image chunk, 512 raw bytes per packet.
+    static let sendImage: UInt32 = 0xC0
+    /// UDP: per-chunk image acknowledgement. Extra = `<id>|<index>#`.
+    static let imageAck: UInt32 = 0xC1
 
     static let sendCheckOpt: UInt32 = 0x0000_0100
     static let fileAttachOpt: UInt32 = 0x0020_0000
@@ -226,5 +230,43 @@ enum PacketNo {
         defer { lock.unlock() }
         counter += 1
         return counter
+    }
+}
+
+/// One chunk of a FeiQiu inline image (SENDIMAGE 0xC0).
+/// Extra = `id|total|offset|chunks|index|chunkLen|0|code|0|flags#`
+/// + one NUL + raw bytes. index is 1-based; code 2 = JPEG,
+/// code 1 = FeiQiu's proprietary `LZW!` container.
+struct ImageChunk {
+    var id: String
+    var total: Int
+    var offset: Int
+    var chunks: Int
+    var index: Int
+    var code: Int
+    var data: Data
+
+    static func parse(extra: Data) -> ImageChunk? {
+        guard let hash = extra.firstIndex(of: UInt8(ascii: "#")) else { return nil }
+        let header = String(decoding: extra[..<hash], as: UTF8.self)
+        let f = header.split(separator: "|", omittingEmptySubsequences: false)
+        guard f.count >= 10,
+              let total = Int(f[1]), let offset = Int(f[2]),
+              let chunks = Int(f[3]), let index = Int(f[4]),
+              let chunkLen = Int(f[5]), let code = Int(f[7]),
+              total > 0, chunks > 0, index >= 1, index <= chunks,
+              offset >= 0, chunkLen > 0
+        else { return nil }
+        var start = extra.index(after: hash)
+        if start < extra.endIndex, extra[start] == 0 {
+            start = extra.index(after: start)
+        }
+        let available = extra.distance(from: start, to: extra.endIndex)
+        let take = min(chunkLen, available)
+        guard take > 0 else { return nil }
+        let end = extra.index(start, offsetBy: take)
+        return ImageChunk(id: String(f[0]), total: total, offset: offset,
+                          chunks: chunks, index: index, code: code,
+                          data: Data(extra[start..<end]))
     }
 }
