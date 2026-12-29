@@ -1,6 +1,8 @@
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import QuickLook
+import AVFoundation
 
 struct ChatView: View {
     @EnvironmentObject private var store: ContactStore
@@ -81,6 +83,8 @@ struct MessageBubble: View {
     var copyAllText: String = ""
     var onReply: (String) -> Void = { _ in }
     @State private var showingSelectable = false
+    @State private var showingPreview = false
+    @State private var videoThumbnail: UIImage?
 
     var body: some View {
         HStack {
@@ -112,6 +116,11 @@ struct MessageBubble: View {
             }
             if !message.isOutgoing { Spacer() }
         }
+        .fullScreenCover(isPresented: $showingPreview) {
+            if let url = message.localURL {
+                QuickLookPreview(url: url).ignoresSafeArea()
+            }
+        }
         .sheet(isPresented: $showingSelectable) {
             SelectableTextSheet(text: message.isFile ? (message.fileName ?? "") : message.text)
         }
@@ -127,6 +136,28 @@ struct MessageBubble: View {
                     .scaledToFit()
                     .frame(maxWidth: 220, maxHeight: 220)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .onTapGesture { showingPreview = true }
+            }
+            if message.isVideoFile, let url = message.localURL,
+               FileManager.default.fileExists(atPath: url.path) {
+                ZStack {
+                    if let videoThumbnail {
+                        Image(uiImage: videoThumbnail)
+                            .resizable().scaledToFill()
+                            .frame(width: 220, height: 140)
+                            .clipped()
+                    } else {
+                        Rectangle().fill(Color.black.opacity(0.7))
+                            .frame(width: 220, height: 140)
+                    }
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 44))
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                .frame(width: 220, height: 140)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .onTapGesture { showingPreview = true }
+                .task { await loadVideoThumbnail(url: url) }
             }
             HStack(spacing: 8) {
                 Image(systemName: "doc.fill")
@@ -183,6 +214,12 @@ struct MessageBubble: View {
 
     @ViewBuilder
     private var copyMenu: some View {
+        if message.isPreviewableFile, let url = message.localURL,
+           FileManager.default.fileExists(atPath: url.path) {
+            Button { showingPreview = true } label: {
+                Label("预览", systemImage: "eye")
+            }
+        }
         Button {
             showingSelectable = true
         } label: {
@@ -393,6 +430,41 @@ struct BubbleTextView: UIViewRepresentable {
                 })
             }
             return UIMenu(children: actions)
+        }
+    }
+}
+
+
+extension MessageBubble {
+    func loadVideoThumbnail(url: URL) async {
+        guard videoThumbnail == nil else { return }
+        let asset = AVURLAsset(url: url)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 440, height: 280)
+        if let cg = try? await gen.image(at: CMTime(seconds: 0.5, preferredTimescale: 600)).image {
+            videoThumbnail = UIImage(cgImage: cg)
+        }
+    }
+}
+
+/// Full-screen QuickLook preview: images pinch-zoom, videos play.
+struct QuickLookPreview: UIViewControllerRepresentable {
+    let url: URL
+    func makeCoordinator() -> Coordinator { Coordinator(url: url) }
+    func makeUIViewController(context: Context) -> QLPreviewController {
+        let vc = QLPreviewController()
+        vc.dataSource = context.coordinator
+        return vc
+    }
+    func updateUIViewController(_ vc: QLPreviewController, context: Context) {}
+    final class Coordinator: NSObject, QLPreviewControllerDataSource {
+        let url: URL
+        init(url: URL) { self.url = url }
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+        func previewController(_ controller: QLPreviewController,
+                               previewItemAt index: Int) -> QLPreviewItem {
+            url as NSURL
         }
     }
 }

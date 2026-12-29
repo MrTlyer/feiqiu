@@ -160,6 +160,14 @@ struct ChatMessage: Identifiable, Hashable, Codable {
         return ["jpg", "jpeg", "png", "gif", "bmp"].contains(ext)
     }
 
+    var isVideoFile: Bool {
+        guard let fileName else { return false }
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        return ["mp4", "mov", "m4v", "avi", "mkv", "webm"].contains(ext)
+    }
+
+    var isPreviewableFile: Bool { isImageFile || isVideoFile }
+
     var localURL: URL? {
         guard let localRelativePath else { return nil }
         return FileManager.default
