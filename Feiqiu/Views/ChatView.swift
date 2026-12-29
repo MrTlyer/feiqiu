@@ -3,12 +3,16 @@ import UIKit
 import UniformTypeIdentifiers
 import QuickLook
 import AVFoundation
+import PhotosUI
+import CoreTransferable
 
 struct ChatView: View {
     @EnvironmentObject private var store: ContactStore
     let contact: Contact
     @State private var draft = ""
     @State private var showingFilePicker = false
+    @State private var showingPhotosPicker = false
+    @State private var pickedItem: PhotosPickerItem?
 
     /// Live contact from the store (the passed-in value is a
     /// snapshot), so the title route updates as traffic switches
@@ -52,6 +56,11 @@ struct ChatView: View {
                 } label: {
                     Image(systemName: "paperclip")
                 }
+                Button {
+                    showingPhotosPicker = true
+                } label: {
+                    Image(systemName: "photo.on.rectangle")
+                }
                 TextField("输入消息", text: $draft, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
@@ -67,12 +76,65 @@ struct ChatView: View {
         }
         .navigationTitle(liveContact.chatTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .photosPicker(isPresented: $showingPhotosPicker,
+                      selection: $pickedItem,
+                      matching: .any(of: [.images, .videos]))
+        .onChange(of: pickedItem) { _, item in
+            guard let item else { return }
+            pickedItem = nil
+            Task { await sendPicked(item) }
+        }
         .fileImporter(isPresented: $showingFilePicker,
                       allowedContentTypes: [.item],
                       allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first {
                 store.sendFile(url: url, to: contact)
             }
+        }
+    }
+
+    /// Album pick -> existing file-send path. Images are re-encoded
+    /// as JPEG (HEIC would not display on Windows FeiQiu); videos
+    /// are copied as-is via a file representation (no full load
+    /// into memory).
+    private func sendPicked(_ item: PhotosPickerItem) async {
+        let types = item.supportedContentTypes
+        if types.contains(where: { $0.conforms(to: .movie) }) {
+            if let movie = try? await item.loadTransferable(type: PickedMovie.self) {
+                store.sendFile(url: movie.url, to: contact)
+            } else {
+                store.log("相册视频读取失败")
+            }
+            return
+        }
+        guard let data = try? await item.loadTransferable(type: Data.self) else {
+            store.log("相册图片读取失败")
+            return
+        }
+        let jpeg = UIImage(data: data)?.jpegData(compressionQuality: 0.9) ?? data
+        let name = "照片-\(Int(Date().timeIntervalSince1970)).jpg"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        do {
+            try jpeg.write(to: url)
+            store.sendFile(url: url, to: contact)
+        } catch {
+            store.log("相册图片暂存失败：\(error)")
+        }
+    }
+}
+
+struct PickedMovie: Transferable {
+    let url: URL
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { movie in
+            SentTransferredFile(movie.url)
+        } importing: { received in
+            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent("视频-\(Int(Date().timeIntervalSince1970)).\(ext)")
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.copyItem(at: received.file, to: dest)
+            return PickedMovie(url: dest)
         }
     }
 }

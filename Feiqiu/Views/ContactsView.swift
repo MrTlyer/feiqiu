@@ -8,6 +8,7 @@ struct ContactsView: View {
     @State private var showingSettings = false
     @State private var showingDebugLog = false
     @State private var editingContact: Contact?
+    @State private var localIPs: (lan: String?, ts: String?) = UDPService.localAddresses()
 
     var body: some View {
         NavigationStack {
@@ -47,7 +48,9 @@ struct ContactsView: View {
             }
             .navigationTitle("飞秋")
             .safeAreaInset(edge: .bottom) {
-                HStack(spacing: 6) {
+                VStack(spacing: 2) {
+                    Text("内网 \(localIPs.lan ?? "未检测") · TS \(localIPs.ts ?? "未检测")")
+                    HStack(spacing: 6) {
                     Text("飞秋 v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")")
                     Link(destination: URL(string: "https://github.com/MrTlyer/feiqiu")!) {
                         Image("GitHubMark")
@@ -56,6 +59,7 @@ struct ContactsView: View {
                             .frame(width: 18, height: 18)
                     }
                     .accessibilityLabel("GitHub 项目")
+                    }
                 }
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -77,7 +81,7 @@ struct ContactsView: View {
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button { store.scan() } label: {
+                    Button { localIPs = UDPService.localAddresses(); store.scan() } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                     Button { showingAdd = true } label: {
@@ -94,6 +98,7 @@ struct ContactsView: View {
                     )
                 }
             }
+            .onAppear { localIPs = UDPService.localAddresses() }
             .sheet(isPresented: $showingAdd) { AddContactView() }
             .sheet(isPresented: $showingSettings) { SettingsView() }
             .sheet(isPresented: $showingDebugLog) { DebugLogView() }

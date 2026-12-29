@@ -251,6 +251,42 @@ final class UDPService {
         }
     }
 
+    /// All local IPv4 addresses by interface, for the main-screen
+    /// "本机 IP" line. LAN = en0/private ranges; TS = 100.64/10
+    /// (CGNAT range Tailscale uses). Under Loon the TS interface
+    /// usually is not visible (TUN shows a 198.18/15 fake address,
+    /// which we deliberately ignore), so ts may be nil -> UI shows
+    /// 未检测 instead of guessing.
+    static func localAddresses() -> (lan: String?, ts: String?) {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return (nil, nil) }
+        defer { freeifaddrs(ifaddr) }
+        var lan: String?
+        var ts: String?
+        var pointer: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = pointer {
+            let interface = current.pointee
+            pointer = interface.ifa_next
+            guard interface.ifa_addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: interface.ifa_name)
+            var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            getnameinfo(interface.ifa_addr,
+                        socklen_t(interface.ifa_addr.pointee.sa_len),
+                        &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST)
+            let ip = String(cString: hostname)
+            let o = ip.split(separator: ".").compactMap { Int($0) }
+            guard o.count == 4 else { continue }
+            if o[0] == 100, (64...127).contains(o[1]) {
+                if ts == nil { ts = ip }
+            } else if name == "en0" || o[0] == 192 && o[1] == 168
+                        || o[0] == 10 || o[0] == 172 && (16...31).contains(o[1]) {
+                if lan == nil || name == "en0" { lan = ip }
+            }
+            // 198.18/15 (Loon TUN fake) and loopback are ignored.
+        }
+        return (lan, ts)
+    }
+
     static func localWiFiIPv4() -> String? {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
