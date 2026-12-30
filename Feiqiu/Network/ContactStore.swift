@@ -60,6 +60,7 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
+        ExternalRecordsStore.shared.onLog = { [weak self] line in self?.log(line) }
         log("App 启动 v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")，开始监听")
         udp.startListening()
         files.startListening()
@@ -1053,6 +1054,7 @@ final class ContactStore: ObservableObject {
             UserDefaults.standard.set(data, forKey: "messages")
         }
         UserDefaults.standard.set(Array(suppressedAddresses), forKey: "suppressedAddresses")
+        ExternalRecordsStore.shared.scheduleChatSync(messages: messages, contacts: contacts)
     }
 
     private func loadPersisted() {

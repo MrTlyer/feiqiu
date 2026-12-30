@@ -8,6 +8,7 @@ struct ContactsView: View {
     @State private var showingSettings = false
     @State private var showingDebugLog = false
     @State private var showingWOL = false
+    @State private var showingPassword = false
     @State private var editingContact: Contact?
     @State private var localIPs: (lan: String?, ts: String?) = UDPService.localAddresses()
 
@@ -83,6 +84,9 @@ struct ContactsView: View {
                     Button { showingWOL = true } label: {
                         Image(systemName: "power")
                     }
+                    Button { showingPassword = true } label: {
+                        Image(systemName: "key")
+                    }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button { localIPs = UDPService.localAddresses(); store.scan() } label: {
@@ -107,6 +111,7 @@ struct ContactsView: View {
             .sheet(isPresented: $showingSettings) { SettingsView() }
             .sheet(isPresented: $showingDebugLog) { DebugLogView() }
             .sheet(isPresented: $showingWOL) { WOLView() }
+            .sheet(isPresented: $showingPassword) { PasswordGeneratorView() }
             .sheet(item: $editingContact) { contact in
                 EditContactView(contact: contact)
             }
@@ -211,6 +216,8 @@ struct SettingsView: View {
     @State private var showingImporter = false
     @State private var exportDocument = ContactsBackupDocument()
     @State private var importResult: String?
+    @State private var showingFolderPicker = false
+    @ObservedObject private var external = ExternalRecordsStore.shared
 
     var body: some View {
         NavigationStack {
@@ -230,10 +237,36 @@ struct SettingsView: View {
                         Text(importResult).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
+                Section("记录保存文件夹（删飞秋不删记录）") {
+                    if let name = external.folderName {
+                        Text("当前：\(name)（feiqiu-chat-records.txt / feiqiu-password-records.txt 自动同步）")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        Text("未选择。选「文件」App 的下载文件夹后，聊天记录与密码生成记录自动同步到那里，删除飞秋不会删除。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Button(external.folderName == nil ? "选择文件夹（如下载）" : "更换文件夹") {
+                        showingFolderPicker = true
+                    }
+                    if external.hasFolder {
+                        Button("立即同步一次") {
+                            external.syncChatNow(messages: store.messages, contacts: store.contacts)
+                            external.syncPasswordRecords(PasswordHistory.shared.records)
+                        }
+                    }
+                }
                 Section {
                     Text("App 在后台时收不到新消息，打开 App 后接收。这是无服务器方案的固有边界。左滑联系人可删除（聊天记录一并删除，已接收的文件保留在「文件」App 里）；删除后扫描不会再带回，对方发消息或手动重新添加则恢复。文件是拉取模型：发送后保持 App 前台等对方接收；Tailscale 场景下发文件还需 Loon 的 peer-passthrough-ports 放行 TCP 2425。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+            }
+            .fileImporter(isPresented: $showingFolderPicker,
+                          allowedContentTypes: [.folder]) { result in
+                if case .success(let url) = result {
+                    external.setFolder(url)
+                    external.syncChatNow(messages: store.messages, contacts: store.contacts)
+                    external.syncPasswordRecords(PasswordHistory.shared.records)
                 }
             }
             .fileExporter(isPresented: $showingExporter,
