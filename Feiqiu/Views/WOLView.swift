@@ -1,5 +1,6 @@
 import SwiftUI
 import Network
+import Darwin
 
 // MARK: - Wake-on-LAN (RemoteBoot-style)
 
@@ -38,7 +39,11 @@ enum WOLStatus: Equatable {
 final class WOLStore: ObservableObject {
     @Published var devices: [WOLDevice] = [] { didSet { save() } }
     @Published var statuses: [UUID: WOLStatus] = [:]
+    @Published var resolvedIPs: [UUID: [String]] = [:]
     @Published var lastMessage: String?
+    /// Wired to ContactStore.log so WOL activity shows in 调试日志.
+    var onLog: ((String) -> Void)?
+    func log(_ line: String) { onLog?("WOL \(line)") }
 
     private let key = "wolDevices.v1"
     private var wakeTasks: [UUID: Task<Void, Never>] = [:]
@@ -64,7 +69,23 @@ final class WOLStore: ObservableObject {
         } else {
             devices.append(device)
         }
+        log("保存设备 \(device.name) 目标=\(device.target) MAC=\(device.mac) 端口=\(device.port)")
+        resolve(device)
     }
+
+    /// Resolve a domain target to its IPs for display + logging.
+    func resolve(_ device: WOLDevice) {
+        guard WOLService.isDomain(device.target) else {
+            resolvedIPs[device.id] = [device.target]
+            return
+        }
+        Task {
+            let ips = await WOLService.resolveAll(device.target)
+            resolvedIPs[device.id] = ips
+            log("解析 \(device.name) \(device.target) → \(ips.isEmpty ? "失败（无结果）" : ips.joined(separator: ", "))")
+        }
+    }
+    func resolveAll() { for d in devices { resolve(d) } }
 
     func delete(_ device: WOLDevice) {
         wakeTasks[device.id]?.cancel()
@@ -82,9 +103,10 @@ final class WOLStore: ObservableObject {
         if statuses[device.id] == .waking { return }
         statuses[device.id] = .checking
         Task {
-            let awake = await WOLService.probe(target: device.target)
+            let r = await WOLService.probeDetail(target: device.target)
+            log("探测 \(device.name) 目标=\(device.target) 解析=\(resolvedIPs[device.id]?.joined(separator: ",") ?? "-") 结果=\(r.awake ? "在线（TCP \(r.port ?? 0) 通）" : "不在线（22/5900/445 均不通）")")
             if statuses[device.id] == .checking {
-                statuses[device.id] = awake ? .awake : .asleep
+                statuses[device.id] = r.awake ? .awake : .asleep
             }
         }
     }
@@ -105,28 +127,37 @@ final class WOLStore: ObservableObject {
     func boot(_ device: WOLDevice) {
         guard WOLService.macBytes(device.mac) != nil else {
             lastMessage = "\(device.name)：MAC 地址格式不对"
+            log("发送失败 \(device.name)：MAC 格式不对 mac=\(device.mac)")
             return
         }
         wakeTasks[device.id]?.cancel()
         statuses[device.id] = .waking
         lastMessage = "已向 \(device.name) 发送魔术包，等待上线…"
         wakeTasks[device.id] = Task {
-            await WOLService.sendMagicPacket(mac: device.mac,
+            let ips = await WOLService.resolveAll(device.target)
+            if WOLService.isDomain(device.target) { resolvedIPs[device.id] = ips }
+            log("发送魔术包 \(device.name) 目标=\(device.target) 解析IP=\(ips.isEmpty ? "解析失败" : ips.joined(separator: ",")) 端口=\(device.port) MAC=\(device.mac)")
+            let sent = await WOLService.sendMagicPacket(mac: device.mac,
                                              target: device.target,
                                              port: device.port)
+            log("魔术包发送结果 \(device.name)：\(sent)/3 次成功（UDP 无回执，成功=已发出）")
             // Poll for ~60 seconds; a sleeping Mac that accepts the
             // packet usually answers within a few seconds.
-            for _ in 0..<12 {
+            for round in 0..<12 {
                 if Task.isCancelled { return }
-                if await WOLService.probe(target: device.target) {
+                let r = await WOLService.probeDetail(target: device.target)
+                log("唤醒探测 \(device.name) 第\(round + 1)次 目标=\(device.target) 结果=\(r.awake ? "在线（TCP \(r.port ?? 0) 通）" : "不在线")")
+                if r.awake {
                     statuses[device.id] = .awake
                     lastMessage = "\(device.name) 已唤醒"
+                    log("\(device.name) 已唤醒")
                     return
                 }
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
             if !Task.isCancelled {
                 statuses[device.id] = .asleep
+                log("\(device.name) 未唤醒：60 秒探测均不在线")
                 lastMessage = "\(device.name) 未唤醒：魔术包已发，但 60 秒内探测不到在线（查目标地址、Mac 的「唤醒以供网络访问」设置）"
             }
         }
@@ -159,28 +190,69 @@ enum WOLService {
     /// Send the 102-byte magic packet over UDP, 3 times. The target
     /// may be a TS IP, a LAN/broadcast IP, an IPv6 literal, or a
     /// domain name (NWConnection resolves it, IPv6 included).
-    static func sendMagicPacket(mac: String, target: String, port: Int) async {
-        guard let packet = magicPacket(mac: mac),
-              let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else { return }
-        for attempt in 0..<3 {
-            await sendOnce(packet, target: target, port: nwPort)
-            if attempt < 2 { try? await Task.sleep(nanoseconds: 300_000_000) }
-        }
+    static func isDomain(_ target: String) -> Bool {
+        var a4 = in_addr(); var a6 = in6_addr()
+        return inet_pton(AF_INET, target, &a4) != 1 && inet_pton(AF_INET6, target, &a6) != 1
     }
 
-    private static func sendOnce(_ packet: Data, target: String, port: NWEndpoint.Port) async {
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+    /// All A/AAAA results for a domain (or the literal itself).
+    static func resolveAll(_ target: String) async -> [String] {
+        if !isDomain(target) { return [target] }
+        return await Task.detached(priority: .userInitiated) {
+            var hints = addrinfo()
+            hints.ai_family = AF_UNSPEC
+            hints.ai_socktype = SOCK_DGRAM
+            var result: UnsafeMutablePointer<addrinfo>?
+            guard getaddrinfo(target, nil, &hints, &result) == 0, let first = result else { return [] }
+            defer { freeaddrinfo(result) }
+            var ips: [String] = []
+            var cur: UnsafeMutablePointer<addrinfo>? = first
+            while let node = cur {
+                var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                let family = node.pointee.ai_family
+                if family == AF_INET {
+                    var sin = node.pointee.ai_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                    if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(buf.count)) != nil {
+                        let ip = String(cString: buf); if !ips.contains(ip) { ips.append(ip) }
+                    }
+                } else if family == AF_INET6 {
+                    var sin6 = node.pointee.ai_addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                    if inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(buf.count)) != nil {
+                        let ip = String(cString: buf); if !ips.contains(ip) { ips.append(ip) }
+                    }
+                }
+                cur = node.pointee.ai_next
+            }
+            return ips
+        }.value
+    }
+
+    /// Returns how many of the 3 sends were handed to the network.
+    @discardableResult
+    static func sendMagicPacket(mac: String, target: String, port: Int) async -> Int {
+        guard let packet = magicPacket(mac: mac),
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else { return 0 }
+        var ok = 0
+        for attempt in 0..<3 {
+            if await sendOnce(packet, target: target, port: nwPort) { ok += 1 }
+            if attempt < 2 { try? await Task.sleep(nanoseconds: 300_000_000) }
+        }
+        return ok
+    }
+
+    private static func sendOnce(_ packet: Data, target: String, port: NWEndpoint.Port) async -> Bool {
+        await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             let conn = NWConnection(host: NWEndpoint.Host(target), port: port, using: .udp)
-            let box = ResumeOnce(cont)
+            let box = ResumeOnceBool(cont)
             conn.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    conn.send(content: packet, completion: .contentProcessed { _ in
+                    conn.send(content: packet, completion: .contentProcessed { error in
                         conn.cancel()
-                        box.resume()
+                        box.resume(error == nil)
                     })
                 case .failed, .cancelled:
-                    box.resume()
+                    box.resume(false)
                 default:
                     break
                 }
@@ -188,7 +260,7 @@ enum WOLService {
             conn.start(queue: .global(qos: .userInitiated))
             DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
                 conn.cancel()
-                box.resume()
+                box.resume(false)
             }
         }
     }
@@ -197,13 +269,15 @@ enum WOLService {
     /// listens on (SSH, Screen Sharing, SMB). Any success = awake.
     /// Note: a refused connection also proves the host is up, but
     /// NWConnection reports it as failure, so only open ports count.
-    static func probe(target: String) async -> Bool {
+    static func probe(target: String) async -> Bool { await probeDetail(target: target).awake }
+
+    static func probeDetail(target: String) async -> (awake: Bool, port: Int?) {
         for port in [22, 5900, 445] {
             if await tcpConnect(target: target, port: UInt16(port), timeout: 2) {
-                return true
+                return (true, port)
             }
         }
-        return false
+        return (false, nil)
     }
 
     private static func tcpConnect(target: String, port: UInt16, timeout: TimeInterval) async -> Bool {
@@ -232,16 +306,6 @@ enum WOLService {
 }
 
 /// Resume a continuation exactly once, from any queue.
-private final class ResumeOnce: @unchecked Sendable {
-    private var cont: CheckedContinuation<Void, Never>?
-    private let lock = NSLock()
-    init(_ cont: CheckedContinuation<Void, Never>) { self.cont = cont }
-    func resume() {
-        lock.lock(); let c = cont; cont = nil; lock.unlock()
-        c?.resume()
-    }
-}
-
 private final class ResumeOnceBool: @unchecked Sendable {
     private var cont: CheckedContinuation<Bool, Never>?
     private let lock = NSLock()
@@ -255,10 +319,21 @@ private final class ResumeOnceBool: @unchecked Sendable {
 // MARK: - Views
 
 struct WOLView: View {
+    @EnvironmentObject private var contactStore: ContactStore
     @StateObject private var store = WOLStore()
     @Environment(\.dismiss) private var dismiss
     @State private var editing: WOLDevice?
     @State private var showingAdd = false
+
+    /// Domain targets show their resolved IP(s) under the name.
+    private func targetLabel(_ device: WOLDevice) -> String {
+        guard WOLService.isDomain(device.target) else { return device.target }
+        if let ips = store.resolvedIPs[device.id] {
+            return ips.isEmpty ? "\(device.target) → 解析失败"
+                               : "\(device.target) → \(ips.joined(separator: ", "))"
+        }
+        return "\(device.target) → 解析中…"
+    }
 
     var body: some View {
         NavigationStack {
@@ -286,10 +361,10 @@ struct WOLView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "lightbulb.fill")
                                     .foregroundStyle(store.status(of: device).isAwake ? Color.green : Color.gray)
-                                Text(device.target)
+                                Text(targetLabel(device))
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(2)
+                                    .lineLimit(3)
                             }
                             Text("\(device.mac) · 端口 \(device.port) · \(store.status(of: device).label)")
                                 .font(.caption)
@@ -362,7 +437,11 @@ struct WOLView: View {
                     }
                 }
             }
-            .onAppear { store.checkAll() }
+            .onAppear {
+                store.onLog = { [weak contactStore] in contactStore?.log($0) }
+                store.resolveAll()
+                store.checkAll()
+            }
             .sheet(isPresented: $showingAdd) {
                 WOLEditView(device: nil) { store.upsert($0) }
             }

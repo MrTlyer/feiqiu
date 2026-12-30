@@ -28,7 +28,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mrtlyer.feiqiu
-        MARKETING_VERSION: "0.6.2"
+        MARKETING_VERSION: "0.6.3"
         CURRENT_PROJECT_VERSION: "45"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
