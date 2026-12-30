@@ -5,6 +5,7 @@
 （联系人 + 聊天）。
 
 Windows 版飞秋官网下载：http://www.feiq18.com/ （官网唯一网站，2013 正式版）。
+Tailscale 客户端官网下载：https://tailscale.com/download （iOS / macOS / Windows 均在此下载）。
 
 需求与关键约束见 docs/REQUIREMENTS.md。
 协议探针见 tools/feiq_probe.py。
@@ -38,6 +39,12 @@ IPA 内不含任何人的 Tailscale 地址、账号或联系人信息：
   （照片自动转 JPEG，Windows 飞秋可直接显示）；回形针按钮
   仍可发送任意文件。
 - 主界面底部显示本机内网 IP 与 TS IP。
+- WOL 网络唤醒：主界面左上电源图标进入，添加设备（名称 / MAC /
+  目标 TS IP、IPv6、域名或局域网广播地址 / 端口默认 9），
+  勾选后点 BOOT 发送魔术包，发送后自动探测并显示已唤醒 / 未唤醒；
+  域名目标会显示解析后的真实 IP，长按行可复制解析 IP / 域名 / MAC，
+  发送与探测过程都记入调试日志（搜「WOL」）。
+  导出/导入备份同时涵盖联系人与 WOL 唤醒列表。
 
 ## 文件传输的网络条件（重要）
 
@@ -56,6 +63,21 @@ IPA 内不含任何人的 Tailscale 地址、账号或联系人信息：
   是应用层组网，没有系统网络接口，App 枚举不到 TS 地址；
   切换到原生 Tailscale 客户端后回主界面刷新即可显示。
   关闭 Loon 的「出口 Fake IP」对此不起作用，不要关。
+
+## 与 Tailscale App 配合使用
+
+- 推荐组合：手机装原生 Tailscale App 并开启，飞秋即可经 TS
+  与异地设备互传消息/文件（v0.6.6 已实测原生 TS 开启时运行正常，
+  含 WOL 唤醒）。
+- WOL 唤醒异地电脑：目标填域名（解析到公网 IPv6）或 TS IP 均可；
+  经 Loon 的 Tailscale 时，IPv6 魔术包可能发不出去（日志显示
+  0 次成功），此时关 Loon、改用原生 Tailscale App 再唤醒。
+- 被唤醒的 Mac 需在系统设置开启「唤醒以供网络访问」，
+  合盖未接电源时可能不唤醒；Mac 睡眠时其 Tailscale 会断开，
+  唤醒后不会自动上线，需解锁登录或在 Mac 上运行 Tailscale 的
+  up 命令（先经公网 IPv6 SSH 登录 Mac 再执行亦可）。
+- Loon 与原生 Tailscale 不能同时开（iOS 只有一个 VPN 槽位），
+  按场景切换：日常分流用 Loon，发文件 / WOL 唤醒用原生 TS。
 
 ## 构建（GitHub Actions）
 
