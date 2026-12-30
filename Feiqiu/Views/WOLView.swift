@@ -1,6 +1,7 @@
 import SwiftUI
 import Network
 import Darwin
+import UIKit
 
 // MARK: - Wake-on-LAN (RemoteBoot-style)
 
@@ -433,6 +434,40 @@ struct WOLView: View {
                     }
                     .contentShape(Rectangle())
                     .onTapGesture { editing = device }
+                    .contextMenu {
+                        // Long-press copy: resolved IP(s) first (the
+                        // common need), then domain/target and MAC.
+                        let ips = (store.resolvedIPs[device.id] ?? [])
+                            .filter { $0 != device.target }
+                        ForEach(ips, id: \.self) { ip in
+                            Button {
+                                UIPasteboard.general.string = ip
+                                store.lastMessage = "已复制解析 IP：\(ip)"
+                            } label: {
+                                Label("复制解析 IP \(ip)", systemImage: "doc.on.doc")
+                            }
+                        }
+                        Button {
+                            UIPasteboard.general.string = device.target
+                            store.lastMessage = "已复制\(WOLService.isDomain(device.target) ? "域名" : "目标地址")：\(device.target)"
+                        } label: {
+                            Label("复制\(WOLService.isDomain(device.target) ? "域名" : "目标地址") \(device.target)",
+                                  systemImage: "doc.on.doc")
+                        }
+                        Button {
+                            UIPasteboard.general.string = device.mac
+                            store.lastMessage = "已复制 MAC：\(device.mac)"
+                        } label: {
+                            Label("复制 MAC \(device.mac)", systemImage: "doc.on.doc")
+                        }
+                        Divider()
+                        Button { store.boot(device) } label: {
+                            Label("唤醒", systemImage: "power")
+                        }
+                        Button { editing = device } label: {
+                            Label("编辑", systemImage: "pencil")
+                        }
+                    }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) { store.delete(device) } label: {
                             Label("删除", systemImage: "trash")
