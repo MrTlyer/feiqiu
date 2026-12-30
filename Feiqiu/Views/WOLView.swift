@@ -103,7 +103,9 @@ final class WOLStore: ObservableObject {
         if statuses[device.id] == .waking { return }
         statuses[device.id] = .checking
         Task {
-            let r = await WOLService.probeDetail(target: device.target)
+            let ips = await WOLService.resolveAll(device.target)
+            if WOLService.isDomain(device.target) { resolvedIPs[device.id] = ips }
+            let r = await WOLService.probeDetail(targets: ips.isEmpty ? [device.target] : ips)
             log("探测 \(device.name) 目标=\(device.target) 解析=\(resolvedIPs[device.id]?.joined(separator: ",") ?? "-") 结果=\(r.awake ? "在线（TCP \(r.port ?? 0) 通）" : "不在线（22/5900/445 均不通）")")
             if statuses[device.id] == .checking {
                 statuses[device.id] = r.awake ? .awake : .asleep
@@ -138,14 +140,14 @@ final class WOLStore: ObservableObject {
             if WOLService.isDomain(device.target) { resolvedIPs[device.id] = ips }
             log("发送魔术包 \(device.name) 目标=\(device.target) 解析IP=\(ips.isEmpty ? "解析失败" : ips.joined(separator: ",")) 端口=\(device.port) MAC=\(device.mac)")
             let sent = await WOLService.sendMagicPacket(mac: device.mac,
-                                             target: device.target,
+                                             targets: ips.isEmpty ? [device.target] : ips,
                                              port: device.port)
-            log("魔术包发送结果 \(device.name)：\(sent)/3 次成功（UDP 无回执，成功=已发出）")
+            log("魔术包发送结果 \(device.name)：\(sent) 次成功（每目标 3 次，UDP 无回执，成功=已发出）")
             // Poll for ~60 seconds; a sleeping Mac that accepts the
             // packet usually answers within a few seconds.
             for round in 0..<12 {
                 if Task.isCancelled { return }
-                let r = await WOLService.probeDetail(target: device.target)
+                let r = await WOLService.probeDetail(targets: ips.isEmpty ? [device.target] : ips)
                 log("唤醒探测 \(device.name) 第\(round + 1)次 目标=\(device.target) 结果=\(r.awake ? "在线（TCP \(r.port ?? 0) 通）" : "不在线")")
                 if r.awake {
                     statuses[device.id] = .awake
@@ -196,9 +198,60 @@ enum WOLService {
     }
 
     /// All A/AAAA results for a domain (or the literal itself).
+    /// Uses DoH (AAAA first) so a proxy TUN fake-IP DNS (198.18/15,
+    /// e.g. Loon) cannot hand back a fake IPv4 for a name whose real
+    /// record is IPv6. Fake-range answers are filtered out.
     static func resolveAll(_ target: String) async -> [String] {
         if !isDomain(target) { return [target] }
-        return await Task.detached(priority: .userInitiated) {
+        var ips: [String] = []
+        for type in ["AAAA", "A"] {
+            for ip in await dohQuery(name: target, type: type) where !ips.contains(ip) && !isFakeIP(ip) {
+                ips.append(ip)
+            }
+        }
+        if !ips.isEmpty { return ips }
+        // DoH unreachable: fall back to system resolver, still
+        // dropping fake-range answers rather than displaying them.
+        return await systemResolve(target).filter { !isFakeIP($0) }
+    }
+
+    static func isFakeIP(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        return parts.count == 4 && parts[0] == 198 && (parts[1] == 18 || parts[1] == 19)
+    }
+
+    private struct DoHResponse: Decodable {
+        struct Answer: Decodable { let type: Int; let data: String }
+        let Answer: [Answer]?
+    }
+
+    private static func dohQuery(name: String, type: String) async -> [String] {
+        let wantType = type == "AAAA" ? 28 : 1
+        let endpoints = [
+            "https://cloudflare-dns.com/dns-query",
+            "https://dns.alidns.com/resolve",
+            "https://dns.google/resolve",
+        ]
+        for base in endpoints {
+            var comps = URLComponents(string: base)
+            comps?.queryItems = [URLQueryItem(name: "name", value: name),
+                                 URLQueryItem(name: "type", value: type)]
+            guard let url = comps?.url else { continue }
+            var req = URLRequest(url: url, timeoutInterval: 5)
+            req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let decoded = try? JSONDecoder().decode(DoHResponse.self, from: data),
+                  let answers = decoded.Answer else { continue }
+            let ips = answers.filter { $0.type == wantType }.map { $0.data }
+                .filter { !isDomain($0) }
+            if !ips.isEmpty { return ips }
+        }
+        return []
+    }
+
+    private static func systemResolve(_ target: String) async -> [String] {
+        await Task.detached(priority: .userInitiated) {
             var hints = addrinfo()
             hints.ai_family = AF_UNSPEC
             hints.ai_socktype = SOCK_DGRAM
@@ -223,18 +276,21 @@ enum WOLService {
                 }
                 cur = node.pointee.ai_next
             }
-            return ips
+            // IPv6 first: a DDNS name for WOL usually points at IPv6.
+            return ips.sorted { $0.contains(":") && !$1.contains(":") }
         }.value
     }
 
     /// Returns how many of the 3 sends were handed to the network.
     @discardableResult
-    static func sendMagicPacket(mac: String, target: String, port: Int) async -> Int {
+    static func sendMagicPacket(mac: String, targets: [String], port: Int) async -> Int {
         guard let packet = magicPacket(mac: mac),
               let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else { return 0 }
         var ok = 0
         for attempt in 0..<3 {
-            if await sendOnce(packet, target: target, port: nwPort) { ok += 1 }
+            for target in targets {
+                if await sendOnce(packet, target: target, port: nwPort) { ok += 1 }
+            }
             if attempt < 2 { try? await Task.sleep(nanoseconds: 300_000_000) }
         }
         return ok
@@ -269,12 +325,12 @@ enum WOLService {
     /// listens on (SSH, Screen Sharing, SMB). Any success = awake.
     /// Note: a refused connection also proves the host is up, but
     /// NWConnection reports it as failure, so only open ports count.
-    static func probe(target: String) async -> Bool { await probeDetail(target: target).awake }
-
-    static func probeDetail(target: String) async -> (awake: Bool, port: Int?) {
-        for port in [22, 5900, 445] {
-            if await tcpConnect(target: target, port: UInt16(port), timeout: 2) {
-                return (true, port)
+    static func probeDetail(targets: [String]) async -> (awake: Bool, port: Int?) {
+        for target in targets {
+            for port in [22, 5900, 445] {
+                if await tcpConnect(target: target, port: UInt16(port), timeout: 2) {
+                    return (true, port)
+                }
             }
         }
         return (false, nil)
