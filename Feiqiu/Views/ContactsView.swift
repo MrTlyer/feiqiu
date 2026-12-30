@@ -7,6 +7,7 @@ struct ContactsView: View {
     @State private var showingAdd = false
     @State private var showingSettings = false
     @State private var showingDebugLog = false
+    @State private var showingWOL = false
     @State private var editingContact: Contact?
     @State private var localIPs: (lan: String?, ts: String?) = UDPService.localAddresses()
 
@@ -79,6 +80,9 @@ struct ContactsView: View {
                     Button { showingDebugLog = true } label: {
                         Image(systemName: "ladybug")
                     }
+                    Button { showingWOL = true } label: {
+                        Image(systemName: "power")
+                    }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button { localIPs = UDPService.localAddresses(); store.scan() } label: {
@@ -102,6 +106,7 @@ struct ContactsView: View {
             .sheet(isPresented: $showingAdd) { AddContactView() }
             .sheet(isPresented: $showingSettings) { SettingsView() }
             .sheet(isPresented: $showingDebugLog) { DebugLogView() }
+            .sheet(isPresented: $showingWOL) { WOLView() }
             .sheet(item: $editingContact) { contact in
                 EditContactView(contact: contact)
             }
