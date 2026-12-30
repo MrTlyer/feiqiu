@@ -227,7 +227,18 @@ final class ContactStore: ObservableObject {
         return true
     }
 
-    /// Export all added contacts as JSON backup data.
+    /// WOL devices live in UserDefaults under WOLStore's key; the
+    /// backup reads/writes the same key so no live store is needed.
+    private static let wolDevicesKey = "wolDevices.v1"
+
+    private func loadWOLDevices() -> [WOLDevice] {
+        guard let data = UserDefaults.standard.data(forKey: Self.wolDevicesKey),
+              let decoded = try? JSONDecoder().decode([WOLDevice].self, from: data)
+        else { return [] }
+        return decoded
+    }
+
+    /// Export all added contacts + the WOL wake list as JSON backup.
     func exportContactsData() -> Data? {
         let entries = contacts.map {
             ContactBackup.Entry(address: $0.address,
@@ -236,23 +247,28 @@ final class ContactStore: ObservableObject {
                                 isManual: $0.isManual,
                                 addresses: $0.allAddresses)
         }
+        let wol = loadWOLDevices()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        let data = try? encoder.encode(ContactBackup(contacts: entries))
-        log("导出联系人备份：\(entries.count) 个")
+        let data = try? encoder.encode(ContactBackup(contacts: entries, wolDevices: wol))
+        log("导出备份：联系人 \(entries.count) 个，WOL 设备 \(wol.count) 个")
         return data
     }
 
-    /// Import a contacts backup, merging by address; imported remark
-    /// wins, existing contacts not in the backup are kept.
+    /// Import a backup, merging contacts by address and WOL devices
+    /// by id (falling back to MAC+target); imported values win,
+    /// existing entries not in the backup are kept. Old backups
+    /// without the WOL field leave the wake list untouched.
+    /// Returns (contacts imported, WOL devices imported); (-1, -1)
+    /// when the file is not a valid backup.
     @discardableResult
-    func importContactsData(_ data: Data) -> Int {
+    func importContactsData(_ data: Data) -> (contacts: Int, wol: Int) {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let backup = try? decoder.decode(ContactBackup.self, from: data) else {
-            log("导入联系人备份失败：文件格式不正确")
-            return 0
+            log("导入备份失败：文件格式不正确")
+            return (-1, -1)
         }
         var imported = 0
         for entry in backup.contacts {
@@ -272,8 +288,33 @@ final class ContactStore: ObservableObject {
         }
         mergeDuplicateContacts()
         persist()
-        log("导入联系人备份：\(imported) 个，当前共 \(contacts.count) 个")
-        return imported
+        var wolImported = 0
+        if let wolDevices = backup.wolDevices {
+            var merged = loadWOLDevices()
+            for device in wolDevices {
+                let mac = device.mac.trimmingCharacters(in: .whitespaces)
+                let target = device.target.trimmingCharacters(in: .whitespaces)
+                guard !mac.isEmpty, !target.isEmpty else { continue }
+                var d = device
+                d.mac = mac
+                d.target = target
+                if let i = merged.firstIndex(where: {
+                    $0.id == d.id ||
+                    ($0.mac.lowercased() == mac.lowercased() && $0.target == target)
+                }) {
+                    d.id = merged[i].id
+                    merged[i] = d
+                } else {
+                    merged.append(d)
+                }
+                wolImported += 1
+            }
+            if let encoded = try? JSONEncoder().encode(merged) {
+                UserDefaults.standard.set(encoded, forKey: Self.wolDevicesKey)
+            }
+        }
+        log("导入备份：联系人 \(imported) 个（当前共 \(contacts.count) 个），WOL 设备 \(wolImported) 个\(backup.wolDevices == nil ? "（旧备份无 WOL 字段，唤醒列表未动）" : "")")
+        return (imported, wolImported)
     }
 
     /// Swipe-delete a contact (manual or discovered). Its chat history is

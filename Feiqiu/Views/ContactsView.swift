@@ -218,14 +218,14 @@ struct SettingsView: View {
                 Section("我的昵称") {
                     TextField("昵称", text: $store.nickname)
                 }
-                Section("联系人备份") {
-                    Button("导出全部联系人") {
+                Section("备份（联系人 + WOL 唤醒列表）") {
+                    Button("导出备份") {
                         if let data = store.exportContactsData() {
                             exportDocument = ContactsBackupDocument(data: data)
                             showingExporter = true
                         }
                     }
-                    Button("导入联系人备份") { showingImporter = true }
+                    Button("导入备份") { showingImporter = true }
                     if let importResult {
                         Text(importResult).font(.footnote).foregroundStyle(.secondary)
                     }
@@ -247,8 +247,10 @@ struct SettingsView: View {
                     let scoped = url.startAccessingSecurityScopedResource()
                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                     if let data = try? Data(contentsOf: url) {
-                        let count = store.importContactsData(data)
-                        importResult = count > 0 ? "已导入 \(count) 个联系人" : "导入失败：文件格式不正确"
+                        let result = store.importContactsData(data)
+                        importResult = result.contacts >= 0
+                            ? "已导入 \(result.contacts) 个联系人、\(result.wol) 个 WOL 设备"
+                            : "导入失败：文件格式不正确"
                     } else {
                         importResult = "导入失败：无法读取文件"
                     }

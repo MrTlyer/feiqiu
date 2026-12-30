@@ -91,9 +91,13 @@ struct ContactBackup: Codable {
         var isManual: Bool = true
         var addresses: [String]? = nil
     }
-    var version: Int = 1
+    var version: Int = 2
     var exportedAt: Date = Date()
     var contacts: [Entry] = []
+    /// WOL wake list (v0.6.6+). Optional so backups exported by
+    /// older versions (no such field) still decode; importing one
+    /// leaves the current WOL list untouched.
+    var wolDevices: [WOLDevice]? = nil
 }
 
 /// Lifecycle of a file message. Raw values are persisted, keep stable.
