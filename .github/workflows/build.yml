@@ -1,4 +1,4 @@
-name: Build unsigned IPA
+name: Build Feiqiu IPA
 on:
   push:
     branches: [main]
@@ -10,32 +10,23 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Install XcodeGen
-        run: brew install xcodegen
-      - name: Generate Xcode project
-        run: xcodegen generate
-      - name: Build unsigned .app
+      - name: Build unsigned IPA
         run: |
-          xcodebuild -project Feiqiu.xcodeproj -scheme Feiqiu -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
-      - name: Package unsigned IPA
-        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -project Feiqiu.xcodeproj -scheme Feiqiu -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO build
           VERSION=$(grep -E '^[[:space:]]+MARKETING_VERSION:' project.yml | head -1 | sed 's/.*"\([^"]*\)".*/\1/')
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          IPA_NAME="Feiqiu-v${VERSION}.ipa"
-          echo "IPA_NAME=$IPA_NAME" >> "$GITHUB_ENV"
-          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
           mkdir -p Payload
-          cp -R "$APP_PATH" Payload/
-          zip -r "$IPA_NAME" Payload
-      - name: Upload IPA artifact
-        uses: actions/upload-artifact@v4
+          cp -R ~/Library/Developer/Xcode/DerivedData/*/Build/Products/Release-iphoneos/Feiqiu.app Payload/
+          zip -r Feiqiu-v${VERSION}.ipa Payload
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+      - uses: actions/upload-artifact@v4
         with:
           name: Feiqiu-unsigned-ipa
-          path: ${{ env.IPA_NAME }}
+          path: Feiqiu-v*.ipa
       - name: Publish release
         if: github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.VERSION }}
-          name: 飞秋 iOS v${{ env.VERSION }}
-          files: ${{ env.IPA_NAME }}
+          files: Feiqiu-v*.ipa
