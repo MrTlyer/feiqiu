@@ -5,6 +5,17 @@ import Foundation
 /// bookmark, so deleting Feiqiu does not delete the records.
 /// iOS cannot write to Downloads without the user picking it once
 /// in the document picker; after that the bookmark persists.
+///
+/// Overwrite protection (v0.6.9): after a reinstall the local
+/// records are empty, and picking the same folder again used to
+/// sync that emptiness over the backup, destroying it. A sync now
+/// reads the existing file first: record lines present externally
+/// but missing locally are merged back in (and remembered as
+/// "preserved" lines, so later syncs keep carrying them) instead
+/// of being overwritten. The one exception is a deletion made in
+/// this same install: if the existing file is exactly what this
+/// install last wrote, a smaller local set is an intentional
+/// deletion and is written as-is.
 @MainActor
 final class ExternalRecordsStore: ObservableObject {
     static let shared = ExternalRecordsStore()
@@ -13,6 +24,8 @@ final class ExternalRecordsStore: ObservableObject {
     var onLog: ((String) -> Void)?
 
     private static let bookmarkKey = "recordsFolderBookmark"
+    private static let preservedKey = "externalPreservedRecordLines"
+    private static let lastWrittenKey = "externalLastWrittenRecordLines"
     private var folderURL: URL?
     private var accessing = false
     private var pendingChat: (messages: [ChatMessage], contacts: [Contact])?
@@ -46,17 +59,133 @@ final class ExternalRecordsStore: ObservableObject {
         onLog?("记录保存文件夹已设为「\(url.lastPathComponent)」，聊天与密码记录将自动同步到此，删除飞秋不会删除记录")
     }
 
-    private func write(_ text: String, fileName: String) -> Bool {
-        guard let folderURL else { return false }
-        let target = folderURL.appendingPathComponent(fileName)
-        do {
-            try text.write(to: target, atomically: true, encoding: .utf8)
-            lastSyncText = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-            return true
-        } catch {
-            onLog?("记录同步失败 \(fileName)：\(error.localizedDescription)")
+    // MARK: - Overwrite-protected write
+
+    /// Record blocks in a records file: a "[yyyy-MM-dd HH:mm:ss] ..."
+    /// line plus any continuation lines (multi-line message bodies).
+    private static func recordBlocks(in text: String) -> [String] {
+        var blocks: [String] = []
+        for line in text.components(separatedBy: "\n") {
+            if isRecordLine(line) {
+                blocks.append(line)
+            } else if !blocks.isEmpty, !line.isEmpty {
+                blocks[blocks.count - 1] += "\n" + line
+            }
+        }
+        return blocks
+    }
+
+    private static func isRecordLine(_ line: String) -> Bool {
+        // "[2026-12-31 22:29:45] ..."
+        let chars = Array(line)
+        guard chars.count > 20, chars[0] == "[", chars[20] == "]" else { return false }
+        let digits: Set<Character> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+        for i in [1, 2, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19] where !digits.contains(chars[i]) {
             return false
         }
+        return chars[5] == "-" && chars[8] == "-" && chars[11] == " "
+            && chars[14] == ":" && chars[17] == ":"
+    }
+
+    /// Blocks in `a` beyond the multiplicity present in `b`.
+    private static func multisetDifference(_ a: [String], minus b: [String]) -> [String] {
+        var available: [String: Int] = [:]
+        for block in b { available[block, default: 0] += 1 }
+        var out: [String] = []
+        for block in a {
+            if let n = available[block], n > 0 {
+                available[block] = n - 1
+            } else {
+                out.append(block)
+            }
+        }
+        return out
+    }
+
+    /// Per-block max multiplicity of `a` and `b` (stable when the
+    /// same preserved blocks are re-derived on every sync).
+    private static func multisetUnion(_ a: [String], _ b: [String]) -> [String] {
+        var counts: [String: Int] = [:]
+        for block in a { counts[block, default: 0] += 1 }
+        var out = a
+        var seen: [String: Int] = [:]
+        for block in b {
+            seen[block, default: 0] += 1
+            if seen[block]! > (counts[block] ?? 0) { out.append(block) }
+        }
+        return out
+    }
+
+    private func storedBlocks(_ key: String, for stateKey: String) -> [String] {
+        let dict = UserDefaults.standard.dictionary(forKey: key) as? [String: [String]] ?? [:]
+        return dict[stateKey] ?? []
+    }
+
+    private func storeBlocks(_ blocks: [String], _ key: String, for stateKey: String) {
+        var dict = UserDefaults.standard.dictionary(forKey: key) as? [String: [String]] ?? [:]
+        dict[stateKey] = blocks
+        UserDefaults.standard.set(dict, forKey: key)
+    }
+
+    /// Write local record blocks to `fileName`, merging in any
+    /// external blocks this install does not have (reinstall /
+    /// folder switch) rather than overwriting them. Returns the
+    /// number of preserved external blocks carried into the file,
+    /// or nil if the write was refused or failed.
+    private func writeProtected(header: String, localBlocks: [String],
+                                  fileName: String, label: String) -> Int? {
+        guard let folderURL else { return nil }
+        let target = folderURL.appendingPathComponent(fileName)
+        let stateKey = folderURL.path + "|" + fileName
+
+        var existingBlocks: [String] = []
+        if FileManager.default.fileExists(atPath: target.path) {
+            guard let existing = try? String(contentsOf: target, encoding: .utf8) else {
+                onLog?("\(label)同步已拒绝：外部文件 \(fileName) 存在但读不出来，为防覆盖丢失未写入")
+                return nil
+            }
+            existingBlocks = Self.recordBlocks(in: existing)
+            if existingBlocks.isEmpty,
+               !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               localBlocks.isEmpty {
+                onLog?("\(label)同步已拒绝：本地为空且外部文件 \(fileName) 有内容，为防覆盖丢失未写入")
+                return nil
+            }
+        }
+
+        var preserved = storedBlocks(Self.preservedKey, for: stateKey)
+        let lastWritten = storedBlocks(Self.lastWrittenKey, for: stateKey)
+        let extra = Self.multisetDifference(existingBlocks, minus: localBlocks)
+        if !extra.isEmpty, existingBlocks != lastWritten {
+            // External file was not written by this install (fresh
+            // reinstall, or a folder holding an older backup):
+            // its extra records must survive. When the file is
+            // exactly what this install last wrote, extra blocks
+            // are this install's own intentional deletions (or
+            // already-preserved blocks) and are not re-added.
+            let merged = Self.multisetUnion(preserved, extra)
+            if merged.count > preserved.count {
+                onLog?("\(label)防覆盖：外部 \(fileName) 有 \(extra.count) 条本地没有的记录，已合并保留，不覆盖（本地 \(localBlocks.count) 条）")
+            }
+            preserved = merged
+        }
+
+        // Local blocks plus preserved external blocks, oldest first.
+        // The "[yyyy-MM-dd HH:mm:ss]" prefix sorts lexicographically.
+        let finalBlocks = (localBlocks + preserved).enumerated()
+            .sorted { (String($0.element.prefix(21)), $0.offset) < (String($1.element.prefix(21)), $1.offset) }
+            .map(\.element)
+        let text = ([header, ""] + finalBlocks).joined(separator: "\n") + "\n"
+        do {
+            try text.write(to: target, atomically: true, encoding: .utf8)
+        } catch {
+            onLog?("记录同步失败 \(fileName)：\(error.localizedDescription)")
+            return nil
+        }
+        lastSyncText = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+        storeBlocks(preserved, Self.preservedKey, for: stateKey)
+        storeBlocks(finalBlocks, Self.lastWrittenKey, for: stateKey)
+        return preserved.count
     }
 
     /// Debounced: persist() fires often during transfers.
@@ -78,15 +207,18 @@ final class ExternalRecordsStore: ObservableObject {
                                uniquingKeysWith: { first, _ in first })
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        var lines = ["飞秋聊天记录（自动同步，删除飞秋不影响本文件）", ""]
+        var blocks: [String] = []
         for m in messages.sorted(by: { $0.date < $1.date }) {
             let who = names[m.contactAddress] ?? m.contactAddress
             let dir = m.isOutgoing ? "我 → \(who)" : "\(who) → 我"
             let body = m.isFile ? "[文件] \(m.fileName ?? "") \(m.text)" : m.text
-            lines.append("[\(fmt.string(from: m.date))] \(dir)：\(body)")
+            blocks.append("[\(fmt.string(from: m.date))] \(dir)：\(body)")
         }
-        if write(lines.joined(separator: "\n") + "\n", fileName: "feiqiu-chat-records.txt") {
-            onLog?("聊天记录已同步到「\(folderName ?? "")」/feiqiu-chat-records.txt（\(messages.count) 条）")
+        if let kept = writeProtected(
+            header: "飞秋聊天记录（自动同步，删除飞秋不影响本文件）",
+            localBlocks: blocks, fileName: "feiqiu-chat-records.txt", label: "聊天记录") {
+            let extra = kept > 0 ? "，含外部合并保留 \(kept) 条" : ""
+            onLog?("聊天记录已同步到「\(folderName ?? "")」/feiqiu-chat-records.txt（本地 \(messages.count) 条\(extra)）")
         }
     }
 
@@ -94,12 +226,15 @@ final class ExternalRecordsStore: ObservableObject {
         guard hasFolder else { return }
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        var lines = ["飞秋密码生成记录（自动同步，删除飞秋不影响本文件）", ""]
+        var blocks: [String] = []
         for r in records.sorted(by: { $0.date < $1.date }) {
-            lines.append("[\(fmt.string(from: r.date))] \(r.password)（长度 \(r.password.count)，\(r.classes)）")
+            blocks.append("[\(fmt.string(from: r.date))] \(r.password)（长度 \(r.password.count)，\(r.classes)）")
         }
-        if write(lines.joined(separator: "\n") + "\n", fileName: "feiqiu-password-records.txt") {
-            onLog?("密码生成记录已同步到「\(folderName ?? "")」/feiqiu-password-records.txt（\(records.count) 条）")
+        if let kept = writeProtected(
+            header: "飞秋密码生成记录（自动同步，删除飞秋不影响本文件）",
+            localBlocks: blocks, fileName: "feiqiu-password-records.txt", label: "密码记录") {
+            let extra = kept > 0 ? "，含外部合并保留 \(kept) 条" : ""
+            onLog?("密码生成记录已同步到「\(folderName ?? "")」/feiqiu-password-records.txt（本地 \(records.count) 条\(extra)）")
         }
     }
 }
