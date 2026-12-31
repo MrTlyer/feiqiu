@@ -9,6 +9,7 @@ struct ContactsView: View {
     @State private var showingDebugLog = false
     @State private var showingWOL = false
     @State private var showingPassword = false
+    @State private var showingSearch = false
     @State private var editingContact: Contact?
     @State private var localIPs: (lan: String?, ts: String?) = UDPService.localAddresses()
 
@@ -87,6 +88,9 @@ struct ContactsView: View {
                     Button { showingPassword = true } label: {
                         Image(systemName: "key")
                     }
+                    Button { showingSearch = true } label: {
+                        Image(systemName: "magnifyingglass")
+                    }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button { localIPs = UDPService.localAddresses(); store.scan() } label: {
@@ -112,6 +116,7 @@ struct ContactsView: View {
             .sheet(isPresented: $showingDebugLog) { DebugLogView() }
             .sheet(isPresented: $showingWOL) { WOLView() }
             .sheet(isPresented: $showingPassword) { PasswordGeneratorView() }
+            .sheet(isPresented: $showingSearch) { SearchFavoritesView() }
             .sheet(item: $editingContact) { contact in
                 EditContactView(contact: contact)
             }

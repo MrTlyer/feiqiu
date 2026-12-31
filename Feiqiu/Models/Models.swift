@@ -154,6 +154,11 @@ struct ChatMessage: Identifiable, Hashable, Codable {
     var attachFileID: UInt32? = nil
     /// Raw sender IP for the TCP pull (contactAddress may be a domain).
     var senderAddress: String? = nil
+    /// Favorited by long-press (v0.6.8+). Optional so messages
+    /// persisted before favorites existed still decode.
+    var isFavorite: Bool? = nil
+
+    var favorited: Bool { isFavorite == true }
 
     var isFile: Bool { fileName != nil }
 

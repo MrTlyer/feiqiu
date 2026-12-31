@@ -491,6 +491,40 @@ final class ContactStore: ObservableObject {
         messages.filter { $0.contactAddress == contact.address }
     }
 
+    // MARK: - Search & favorites (v0.6.8)
+
+    /// Display name for a message's conversation (contact may have
+    /// been deleted since; fall back to its address).
+    func contactName(for message: ChatMessage) -> String {
+        contacts.first(where: { $0.address == message.contactAddress })?.displayName
+            ?? message.contactAddress
+    }
+
+    /// Global search across all conversations: message text, file
+    /// name, and contact name/address. Newest first.
+    func searchMessages(_ query: String) -> [ChatMessage] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        return messages.filter { m in
+            m.text.localizedCaseInsensitiveContains(q)
+                || (m.fileName?.localizedCaseInsensitiveContains(q) ?? false)
+                || contactName(for: m).localizedCaseInsensitiveContains(q)
+                || m.contactAddress.localizedCaseInsensitiveContains(q)
+        }.sorted { $0.date > $1.date }
+    }
+
+    var favoriteMessages: [ChatMessage] {
+        messages.filter(\.favorited).sorted { $0.date > $1.date }
+    }
+
+    func toggleFavorite(_ message: ChatMessage) {
+        guard let idx = messages.firstIndex(where: { $0.id == message.id }) else { return }
+        messages[idx].isFavorite = !(messages[idx].isFavorite ?? false)
+        log(messages[idx].favorited ? "收藏消息（\(contactName(for: messages[idx]))）"
+                                    : "取消收藏消息（\(contactName(for: messages[idx]))）")
+        persist()
+    }
+
     // MARK: - File sending
 
     private static var documentsURL: URL {

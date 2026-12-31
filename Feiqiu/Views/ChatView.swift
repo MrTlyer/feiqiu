@@ -158,10 +158,16 @@ struct MessageBubble: View {
                     BubbleTextView(text: message.text,
                                    isOutgoing: message.isOutgoing,
                                    copyAllText: copyAllText,
-                                   onReply: onReply)
+                                   onReply: onReply,
+                                   isFavorite: message.favorited,
+                                   onToggleFavorite: { store.toggleFavorite(message) })
                         .padding(10)
                         .background(message.isOutgoing ? Color.blue : Color.gray.opacity(0.2))
                         .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                if message.favorited {
+                    Label("已收藏", systemImage: "star.fill")
+                        .font(.caption2).foregroundStyle(.orange)
                 }
                 if message.isOutgoing && !message.isFile {
                     HStack(spacing: 8) {
@@ -297,6 +303,12 @@ struct MessageBubble: View {
         } label: {
             Label("回复", systemImage: "arrowshape.turn.up.left")
         }
+        Button {
+            store.toggleFavorite(message)
+        } label: {
+            Label(message.favorited ? "取消收藏" : "收藏",
+                  systemImage: message.favorited ? "star.slash" : "star")
+        }
         if let url = message.localURL, message.isFile,
            FileManager.default.fileExists(atPath: url.path) {
             ShareLink(item: url) {
@@ -398,6 +410,8 @@ struct BubbleTextView: UIViewRepresentable {
     let isOutgoing: Bool
     var copyAllText: String = ""
     var onReply: (String) -> Void = { _ in }
+    var isFavorite: Bool = false
+    var onToggleFavorite: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -473,6 +487,10 @@ struct BubbleTextView: UIViewRepresentable {
                 },
                 UIAction(title: "选择", image: UIImage(systemName: "text.cursor")) { _ in
                     textView.selectedRange = full
+                },
+                UIAction(title: parent.isFavorite ? "取消收藏" : "收藏",
+                         image: UIImage(systemName: parent.isFavorite ? "star.slash" : "star")) { [weak self] _ in
+                    self?.parent.onToggleFavorite()
                 },
                 UIAction(title: "分享",
                          image: UIImage(systemName: "square.and.arrow.up")) { _ in
