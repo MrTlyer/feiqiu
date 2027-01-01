@@ -160,6 +160,26 @@ struct ChatMessage: Identifiable, Hashable, Codable {
 
     var favorited: Bool { isFavorite == true }
 
+    /// Clipboard-sync message (v0.7.0+). Optional so older records
+    /// decode. On the wire the text carries `clipboardMarker` as a
+    /// prefix (Windows FeiQiu just shows it as a plain message);
+    /// locally the marker is stripped and this flag drives the
+    /// one-tap copy button. Marker detection also covers messages
+    /// received from older/other clients that send the prefix.
+    var isClipboard: Bool? = nil
+
+    static let clipboardMarker = "[剪贴板]\n"
+
+    var isClipboardMessage: Bool {
+        isClipboard == true || text.hasPrefix(Self.clipboardMarker)
+    }
+
+    /// Text to put on the pasteboard (marker stripped).
+    var clipboardText: String {
+        text.hasPrefix(Self.clipboardMarker)
+            ? String(text.dropFirst(Self.clipboardMarker.count)) : text
+    }
+
     var isFile: Bool { fileName != nil }
 
     /// Inline image received via SENDIMAGE chunks (shown as picture).

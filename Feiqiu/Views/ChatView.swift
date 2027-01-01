@@ -13,6 +13,10 @@ struct ChatView: View {
     @State private var showingFilePicker = false
     @State private var showingPhotosPicker = false
     @State private var pickedItem: PhotosPickerItem?
+    /// Clipboard text awaiting send confirmation (preview first, so
+    /// a stray tap never sends whatever happens to be copied).
+    @State private var clipboardToSend: String?
+    @State private var clipboardEmpty = false
 
     /// Live contact from the store (the passed-in value is a
     /// snapshot), so the title route updates as traffic switches
@@ -27,6 +31,13 @@ struct ChatView: View {
             let who = m.isOutgoing ? "我" : liveContact.displayName
             return m.isFile ? "\(who)：[文件] \(m.fileName ?? "")" : "\(who)：\(m.text)"
         }.joined(separator: "\n")
+    }
+
+    /// Truncated preview for the clipboard-send confirmation.
+    private var clipboardPreview: String {
+        guard let s = clipboardToSend else { return "" }
+        let head = String(s.prefix(120))
+        return s.count > 120 ? "\(head)…（共 \(s.count) 字）" : head
     }
 
     var body: some View {
@@ -61,6 +72,18 @@ struct ChatView: View {
                 } label: {
                     Image(systemName: "photo.on.rectangle")
                 }
+                Button {
+                    // Read the pasteboard only on explicit tap.
+                    if let s = UIPasteboard.general.string,
+                       !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        clipboardToSend = s
+                    } else {
+                        clipboardEmpty = true
+                    }
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                }
+                .accessibilityLabel("发送剪贴板")
                 TextField("输入消息", text: $draft, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
@@ -76,6 +99,24 @@ struct ChatView: View {
         }
         .navigationTitle(liveContact.chatTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("发送剪贴板到 \(liveContact.displayName)？",
+                            isPresented: Binding(
+                                get: { clipboardToSend != nil },
+                                set: { if !$0 { clipboardToSend = nil } }),
+                            titleVisibility: .visible) {
+            Button("发送") {
+                if let s = clipboardToSend {
+                    store.sendClipboard(text: s, to: contact)
+                }
+                clipboardToSend = nil
+            }
+            Button("取消", role: .cancel) { clipboardToSend = nil }
+        } message: {
+            Text(clipboardPreview)
+        }
+        .alert("剪贴板没有文本", isPresented: $clipboardEmpty) {
+            Button("好", role: .cancel) {}
+        }
         .photosPicker(isPresented: $showingPhotosPicker,
                       selection: $pickedItem,
                       matching: .any(of: [.images, .videos]))
@@ -147,6 +188,7 @@ struct MessageBubble: View {
     @State private var showingSelectable = false
     @State private var showingPreview = false
     @State private var videoThumbnail: UIImage?
+    @State private var clipboardCopied = false
 
     var body: some View {
         HStack {
@@ -168,6 +210,18 @@ struct MessageBubble: View {
                 if message.favorited {
                     Label("已收藏", systemImage: "star.fill")
                         .font(.caption2).foregroundStyle(.orange)
+                }
+                if message.isClipboardMessage && !message.isFile {
+                    HStack(spacing: 8) {
+                        Label("剪贴板", systemImage: "doc.on.clipboard")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        Button(clipboardCopied ? "已复制" : "一键复制") {
+                            UIPasteboard.general.string = message.clipboardText
+                            clipboardCopied = true
+                            store.log("剪贴板文本已一键复制（\(message.clipboardText.count) 字）")
+                        }
+                        .font(.caption2)
+                    }
                 }
                 if message.isOutgoing && !message.isFile {
                     HStack(spacing: 8) {

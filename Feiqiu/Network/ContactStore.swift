@@ -412,6 +412,19 @@ final class ContactStore: ObservableObject {
         transmit(messageID: message.id)
     }
 
+    /// Clipboard sync (v0.7.0): send pasteboard text to a contact.
+    /// Stored without the wire marker; transmit adds it. Content is
+    /// never logged (clipboards often hold passwords).
+    func sendClipboard(text: String, to contact: Contact) {
+        let message = ChatMessage(contactAddress: contact.address, text: text,
+                                  isOutgoing: true, sendState: .sending,
+                                  isClipboard: true)
+        messages.append(message)
+        log("发送剪贴板文本 to=\(contact.displayName)（\(text.count) 字）")
+        persist()
+        transmit(messageID: message.id)
+    }
+
     /// Re-send a message whose UDP send failed (or was never confirmed).
     func retrySend(_ message: ChatMessage) {
         guard message.isOutgoing, !message.isFile else { return }
@@ -438,7 +451,12 @@ final class ContactStore: ObservableObject {
         if let contact, contact.allAddresses.count > 1 {
             log("消息发送路由 to=\(dest)（优先WiFi，失败切TS）")
         }
-        let (body, needsUTF8) = GBKCodec.encodeForSend(message.text)
+        // Clipboard messages carry the marker on the wire so the
+        // receiving FeiQiu iOS shows the one-tap copy button;
+        // Windows just displays it as a labelled plain message.
+        let wireText = message.isClipboard == true
+            ? ChatMessage.clipboardMarker + message.text : message.text
+        let (body, needsUTF8) = GBKCodec.encodeForSend(wireText)
         var command = IPMSG.sendMsg | IPMSG.sendCheckOpt
         if needsUTF8 { command |= IPMSG.utf8Opt }
         let packetNo = PacketNo.next()
@@ -831,9 +849,20 @@ final class ContactStore: ObservableObject {
             // Marker-only (or otherwise empty) messages get no text
             // bubble; the picture bubble follows when chunks complete.
             if !displayText.isEmpty && (attachments.isEmpty || !packet.textIsAttachmentList) {
-                log("收到消息 from=\(rawAddress) user=\(packet.user)：\(displayText)")
-                messages.append(ChatMessage(contactAddress: address, text: displayText,
-                                            isOutgoing: false, delivered: true))
+                // Clipboard sync: strip the wire marker, flag the
+                // message for the one-tap copy button, and keep the
+                // content out of the log.
+                if displayText.hasPrefix(ChatMessage.clipboardMarker) {
+                    let clip = String(displayText.dropFirst(ChatMessage.clipboardMarker.count))
+                    log("收到剪贴板文本 from=\(rawAddress) user=\(packet.user)（\(clip.count) 字）")
+                    messages.append(ChatMessage(contactAddress: address, text: clip,
+                                                isOutgoing: false, delivered: true,
+                                                isClipboard: true))
+                } else {
+                    log("收到消息 from=\(rawAddress) user=\(packet.user)：\(displayText)")
+                    messages.append(ChatMessage(contactAddress: address, text: displayText,
+                                                isOutgoing: false, delivered: true))
+                }
             }
             for attachment in attachments {
                 if attachment.isDirectory {
