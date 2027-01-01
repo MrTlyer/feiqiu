@@ -25,7 +25,6 @@ jobs:
           name: Feiqiu-unsigned-ipa
           path: Feiqiu-v*.ipa
       - name: Publish release
-        if: github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.VERSION }}
