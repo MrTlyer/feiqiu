@@ -53,6 +53,20 @@ struct ContactsView: View {
             .navigationTitle("飞秋")
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 2) {
+                    HStack(spacing: 0) {
+                        toolButton("gearshape", "设置") { showingSettings = true }
+                        toolButton("ladybug", "调试日志") { showingDebugLog = true }
+                        toolButton("power", "WOL 唤醒") { showingWOL = true }
+                        toolButton("key", "密码生成器") { showingPassword = true }
+                        toolButton("magnifyingglass", "搜索与收藏") { showingSearch = true }
+                        toolButton("doc.on.clipboard", "剪贴板") { showingClipboard = true }
+                        toolButton("arrow.clockwise", "刷新扫描") {
+                            localIPs = UDPService.localAddresses(); store.scan()
+                        }
+                        toolButton("plus", "添加联系人") { showingAdd = true }
+                    }
+                    .font(.title3)
+                    .padding(.vertical, 4)
                     Text("内网 \(localIPs.lan ?? "未检测") · TS \(localIPs.ts ?? "未检测")")
                     HStack(spacing: 6) {
                     Text("飞秋 v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")")
@@ -75,42 +89,12 @@ struct ContactsView: View {
             .navigationDestination(for: Contact.self) { contact in
                 ChatView(contact: contact)
             }
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarLeading) {
-                    Button { showingSettings = true } label: {
-                        Image(systemName: "gearshape")
-                    }
-                    Button { showingDebugLog = true } label: {
-                        Image(systemName: "ladybug")
-                    }
-                    Button { showingWOL = true } label: {
-                        Image(systemName: "power")
-                    }
-                    Button { showingPassword = true } label: {
-                        Image(systemName: "key")
-                    }
-                    Button { showingSearch = true } label: {
-                        Image(systemName: "magnifyingglass")
-                    }
-                    Button { showingClipboard = true } label: {
-                        Image(systemName: "doc.on.clipboard")
-                    }
-                }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button { localIPs = UDPService.localAddresses(); store.scan() } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    Button { showingAdd = true } label: {
-                        Image(systemName: "plus")
-                    }
-                }
-            }
             .overlay {
                 if store.contacts.isEmpty {
                     ContentUnavailableView(
                         "暂无联系人",
                         systemImage: "person.2.slash",
-                        description: Text("点右上角刷新扫描局域网，或 + 手动添加 IP / MagicDNS 域名（Tailscale 场景）")
+                        description: Text("点底部刷新扫描局域网，或 + 手动添加 IP / MagicDNS 域名（Tailscale 场景）")
                     )
                 }
             }
@@ -126,6 +110,16 @@ struct ContactsView: View {
                 EditContactView(contact: contact)
             }
         }
+    }
+
+    private func toolButton(_ systemName: String, _ label: String,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(label)
     }
 }
 
