@@ -246,19 +246,14 @@ struct SettingsView: View {
                         Text("当前：\(name)（feiqiu-chat-records.txt / feiqiu-password-records.txt / feiqiu-clipboard-records.txt 自动同步）")
                             .font(.footnote).foregroundStyle(.secondary)
                     } else {
-                        Text("未选择。选「文件」App 的下载文件夹后，聊天记录、密码生成记录与剪贴板内容自动同步到那里，删除飞秋不会删除；重装后选同一文件夹，剪贴板内容自动导入。")
+                        Text("未选择。选「文件」App 的下载文件夹后，聊天记录、密码生成记录与剪贴板内容自动同步到那里，删除飞秋不会删除；重装后选同一文件夹，聊天记录、密码记录与剪贴板内容自动导入恢复。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     Button(external.folderName == nil ? "选择文件夹（如下载）" : "更换文件夹") {
                         showingFolderPicker = true
                     }
                     if external.hasFolder {
-                        Button("立即同步一次") {
-                            external.syncChatNow(messages: store.messages, contacts: store.contacts)
-                            external.syncPasswordRecords(PasswordHistory.shared.records)
-                            ClipboardHistory.shared.importExternal()
-                            external.syncClipboardRecords(ClipboardHistory.shared.records)
-                        }
+                        Button("立即同步一次") { importAndSyncAll() }
                     }
                 }
                 Section {
@@ -271,10 +266,7 @@ struct SettingsView: View {
                           allowedContentTypes: [.folder]) { result in
                 if case .success(let url) = result {
                     external.setFolder(url)
-                    external.syncChatNow(messages: store.messages, contacts: store.contacts)
-                    external.syncPasswordRecords(PasswordHistory.shared.records)
-                    ClipboardHistory.shared.importExternal()
-                    external.syncClipboardRecords(ClipboardHistory.shared.records)
+                    importAndSyncAll()
                 }
             }
             .fileExporter(isPresented: $showingExporter,
@@ -305,6 +297,21 @@ struct SettingsView: View {
                     Button("完成") { dismiss() }
                 }
             }
+        }
+    }
+
+    /// All three record files: import external-only records
+    /// first (reinstall recovery), then sync. A file that
+    /// cannot be read is neither imported nor synced over.
+    private func importAndSyncAll() {
+        if store.importExternalChatRecords() {
+            external.syncChatNow(messages: store.messages, contacts: store.contacts)
+        }
+        if PasswordHistory.shared.importExternal() {
+            external.syncPasswordRecords(PasswordHistory.shared.records)
+        }
+        if ClipboardHistory.shared.importExternal() {
+            external.syncClipboardRecords(ClipboardHistory.shared.records)
         }
     }
 }

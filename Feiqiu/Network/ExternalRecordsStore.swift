@@ -249,18 +249,46 @@ final class ExternalRecordsStore: ObservableObject {
         }
     }
 
-    /// External clipboard blocks for import after a reinstall.
+    /// External record blocks for import after a reinstall.
     /// nil = no folder, or the file exists but cannot be read
     /// (import and sync must then not overwrite it); [] = no file yet.
-    func readClipboardExternalBlocks() -> [String]? {
+    func readExternalBlocks(fileName: String, label: String) -> [String]? {
         guard let folderURL else { return nil }
-        let target = folderURL.appendingPathComponent("feiqiu-clipboard-records.txt")
+        let target = folderURL.appendingPathComponent(fileName)
         guard FileManager.default.fileExists(atPath: target.path) else { return [] }
         guard let text = try? String(contentsOf: target, encoding: .utf8) else {
-            onLog?("剪贴板导入已拒绝：外部文件 feiqiu-clipboard-records.txt 存在但读不出来，为防覆盖丢失未导入未写入")
+            onLog?("\(label)导入已拒绝：外部文件 \(fileName) 存在但读不出来，为防覆盖丢失未导入未写入")
             return nil
         }
         return Self.recordBlocks(in: text)
+    }
+
+    func readClipboardExternalBlocks() -> [String]? {
+        readExternalBlocks(fileName: "feiqiu-clipboard-records.txt", label: "剪贴板")
+    }
+
+    /// True when the external file is exactly what this install
+    /// last wrote: anything in it that is missing locally is this
+    /// install's own intentional deletion, so import must skip it
+    /// (mirrors the writeProtected exception). After a reinstall
+    /// there is no last-written state, so this is false and the
+    /// backup imports in full.
+    func externalIsLastWritten(fileName: String, blocks: [String]) -> Bool {
+        guard let folderURL, !blocks.isEmpty else { return false }
+        let stateKey = folderURL.path + "|" + fileName
+        return blocks == storedBlocks(Self.lastWrittenKey, for: stateKey)
+    }
+
+    /// Blocks just imported into local records must leave the
+    /// preserved set, or the next sync would write them twice
+    /// (once as local, once as preserved external).
+    func noteImported(blocks: [String], fileName: String) {
+        guard let folderURL, !blocks.isEmpty else { return }
+        let stateKey = folderURL.path + "|" + fileName
+        let preserved = storedBlocks(Self.preservedKey, for: stateKey)
+        guard !preserved.isEmpty else { return }
+        storeBlocks(Self.multisetDifference(preserved, minus: blocks),
+                    Self.preservedKey, for: stateKey)
     }
 }
 
@@ -283,19 +311,79 @@ final class PasswordHistory: ObservableObject {
             records = saved
         }
     }
-    func add(_ record: PasswordRecord) {
-        records.append(record)
+    private func persistAndSync() {
         if let data = try? JSONEncoder().encode(records) {
             UserDefaults.standard.set(data, forKey: Self.key)
         }
         ExternalRecordsStore.shared.syncPasswordRecords(records)
     }
+    func add(_ record: PasswordRecord) {
+        records.append(record)
+        persistAndSync()
+    }
     func delete(_ record: PasswordRecord) {
         records.removeAll { $0.id == record.id }
-        if let data = try? JSONEncoder().encode(records) {
-            UserDefaults.standard.set(data, forKey: Self.key)
+        persistAndSync()
+    }
+    /// Merge records found in the external folder but missing
+    /// locally (reinstall / folder switch), same pattern as
+    /// ClipboardHistory.importExternal. Block format:
+    /// "[yyyy-MM-dd HH:mm:ss] <password>（长度 N，<classes>）";
+    /// a block without the suffix (hand-appended) imports as a
+    /// plain password. Logs carry counts only, never passwords.
+    /// Returns false when there is no folder or the external
+    /// file is unreadable (caller must not sync over it then).
+    @discardableResult
+    func importExternal() -> Bool {
+        let external = ExternalRecordsStore.shared
+        guard let blocks = external.readExternalBlocks(
+            fileName: "feiqiu-password-records.txt", label: "密码记录") else { return false }
+        if external.externalIsLastWritten(fileName: "feiqiu-password-records.txt", blocks: blocks) {
+            return true
         }
-        ExternalRecordsStore.shared.syncPasswordRecords(records)
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        func key(date: Date, password: String) -> String {
+            fmt.string(from: date) + "\u{1}" + password
+        }
+        var available: [String: Int] = [:]
+        for r in records { available[key(date: r.date, password: r.password), default: 0] += 1 }
+        var added = 0
+        var importedBlocks: [String] = []
+        for block in blocks {
+            guard block.count > 21,
+                  let date = fmt.date(from: String(block.dropFirst().prefix(19)))
+            else { continue }
+            var rest = String(block.dropFirst(21))
+            if rest.hasPrefix(" ") { rest.removeFirst() }
+            rest = rest.components(separatedBy: "\n").first ?? rest
+            var password = rest
+            var classes = "导入"
+            if let range = rest.range(of: "（长度 ", options: .backwards),
+               rest.hasSuffix("）") {
+                password = String(rest[..<range.lowerBound])
+                let tail = rest[range.upperBound...].dropLast()
+                if let comma = tail.firstIndex(of: "，") {
+                    classes = String(tail[tail.index(after: comma)...])
+                }
+            }
+            guard !password.isEmpty else { continue }
+            let k = key(date: date, password: password)
+            if let n = available[k], n > 0 {
+                available[k] = n - 1
+            } else {
+                records.append(PasswordRecord(password: password, date: date, classes: classes))
+                importedBlocks.append(block)
+                added += 1
+            }
+        }
+        if added > 0 {
+            records.sort { $0.date < $1.date }
+            external.noteImported(blocks: importedBlocks, fileName: "feiqiu-password-records.txt")
+            external.onLog?("密码记录导入：从外部文件夹合并恢复 \(added) 条，本地共 \(records.count) 条")
+            persistAndSync()
+        }
+        return true
     }
 }
 
@@ -387,24 +475,33 @@ final class ClipboardHistory: ObservableObject {
     /// duplicate entries keep their multiplicity and nothing
     /// local is ever dropped. Unreadable external file: no import,
     /// and the protected sync refuses to overwrite it.
-    func importExternal() {
-        guard let blocks = ExternalRecordsStore.shared.readClipboardExternalBlocks() else { return }
+    @discardableResult
+    func importExternal() -> Bool {
+        let external = ExternalRecordsStore.shared
+        guard let blocks = external.readClipboardExternalBlocks() else { return false }
+        if external.externalIsLastWritten(fileName: "feiqiu-clipboard-records.txt", blocks: blocks) {
+            return true
+        }
         var available: [String: Int] = [:]
         for r in records { available[r.importKey, default: 0] += 1 }
         var added = 0
+        var importedBlocks: [String] = []
         for block in blocks {
             guard let parsed = ClipboardRecord.parse(block: block) else { continue }
             if let n = available[parsed.importKey], n > 0 {
                 available[parsed.importKey] = n - 1
             } else {
                 records.append(parsed)
+                importedBlocks.append(block)
                 added += 1
             }
         }
         if added > 0 {
             records.sort { $0.editedDate < $1.editedDate }
-            ExternalRecordsStore.shared.onLog?("剪贴板导入：从外部文件夹合并恢复 \(added) 条，本地共 \(records.count) 条")
+            external.noteImported(blocks: importedBlocks, fileName: "feiqiu-clipboard-records.txt")
+            external.onLog?("剪贴板导入：从外部文件夹合并恢复 \(added) 条，本地共 \(records.count) 条")
             persistAndSync()
         }
+        return true
     }
 }

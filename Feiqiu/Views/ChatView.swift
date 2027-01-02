@@ -97,6 +97,7 @@ struct ChatView: View {
             }
             .padding()
         }
+        .onAppear { store.importExternalChatRecords() }
         .navigationTitle(liveContact.chatTitle)
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog("发送剪贴板到 \(liveContact.displayName)？",

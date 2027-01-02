@@ -81,6 +81,7 @@ struct PasswordGeneratorView: View {
                     }
                 }
             }
+            .onAppear { history.importExternal() }
             .navigationTitle("密码生成器")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

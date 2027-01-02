@@ -44,7 +44,9 @@ final class ContactStore: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        ExternalRecordsStore.shared.onLog = { [weak self] line in self?.log(line) }
         loadPersisted()
+        importExternalChatRecords()
         udp.onPacket = { [weak self] packet, from, reply in
             Task { @MainActor in self?.handle(packet, from: from, reply: reply) }
         }
@@ -60,7 +62,6 @@ final class ContactStore: ObservableObject {
                                      finished: finished, errorText: errorText)
             }
         }
-        ExternalRecordsStore.shared.onLog = { [weak self] line in self?.log(line) }
         log("App 启动 v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")，开始监听")
         udp.startListening()
         files.startListening()
@@ -339,6 +340,127 @@ final class ContactStore: ObservableObject {
         contacts.removeAll { $0.address == contact.address }
         log("已删除联系人 \(contact.displayName)（\(contact.address)）及聊天记录")
         persist()
+        // Flush now (persist only debounces): the external file
+        // must drop these records before any import runs, or the
+        // import would resurrect the deleted conversation.
+        ExternalRecordsStore.shared.syncChatNow(messages: messages, contacts: contacts)
+    }
+
+    /// Merge chat records found in the external folder but missing
+    /// locally (reinstall / folder switch), same pattern as the
+    /// clipboard import. Block format (see syncChatNow):
+    /// "[yyyy-MM-dd HH:mm:ss] 我 → <name>：<body>" or
+    /// "[yyyy-MM-dd HH:mm:ss] <name> → 我：<body>", body may span
+    /// continuation lines. File records ("[文件] name ...") import
+    /// as text bubbles carrying that line, so they display and
+    /// search normally and re-sync to the identical block; the
+    /// file itself is not in the records folder.
+    ///
+    /// Peer matching: display name / remark / peer nickname /
+    /// any address. Unmatched peers get a placeholder contact
+    /// (address "history:<name>", or the name itself when it
+    /// looks like an IP/hostname) so the conversation is visible
+    /// in the list; swipe-edit its address to the real IP/domain
+    /// and the history follows, or re-add the real contact with
+    /// the same remark and the duplicate merge rehomes it.
+    /// Returns false when there is no folder or the external
+    /// file is unreadable (caller must not sync over it then).
+    @discardableResult
+    func importExternalChatRecords() -> Bool {
+        guard started else { return false }
+        let external = ExternalRecordsStore.shared
+        guard let blocks = external.readExternalBlocks(
+            fileName: "feiqiu-chat-records.txt", label: "聊天记录") else { return false }
+        if external.externalIsLastWritten(fileName: "feiqiu-chat-records.txt", blocks: blocks) {
+            return true
+        }
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        func normalized(_ body: String) -> String {
+            // recordBlocks drops blank lines; match that so a
+            // local multi-paragraph message dedupes against its
+            // external block.
+            body.components(separatedBy: "\n").filter { !$0.isEmpty }
+                .joined(separator: "\n")
+        }
+        func key(date: Date, outgoing: Bool, peer: String, body: String) -> String {
+            fmt.string(from: date) + "\u{1}" + (outgoing ? "out" : "in")
+                + "\u{1}" + peer + "\u{1}" + normalized(body)
+        }
+        var available: [String: Int] = [:]
+        for m in messages {
+            let peer = contacts.first(where: { $0.address == m.contactAddress })?.displayName
+                ?? m.contactAddress
+            let body = m.isFile ? "[文件] \(m.fileName ?? "") \(m.text)" : m.text
+            available[key(date: m.date, outgoing: m.isOutgoing, peer: peer, body: body),
+                      default: 0] += 1
+        }
+        var added = 0
+        var placeholders = 0
+        var importedBlocks: [String] = []
+        for block in blocks {
+            guard block.count > 21,
+                  let date = fmt.date(from: String(block.dropFirst().prefix(19)))
+            else { continue }
+            var rest = String(block.dropFirst(21))
+            if rest.hasPrefix(" ") { rest.removeFirst() }
+            let outgoing: Bool
+            let peer: String
+            let body: String
+            if rest.hasPrefix("我 → ") {
+                outgoing = true
+                let tail = String(rest.dropFirst(4))
+                guard let sep = tail.range(of: "：") else { continue }
+                peer = String(tail[..<sep.lowerBound])
+                body = String(tail[sep.upperBound...])
+            } else if let sep = rest.range(of: " → 我：") {
+                outgoing = false
+                peer = String(rest[..<sep.lowerBound])
+                body = String(rest[sep.upperBound...])
+            } else {
+                continue
+            }
+            guard !peer.isEmpty else { continue }
+            let k = key(date: date, outgoing: outgoing, peer: peer, body: body)
+            if let n = available[k], n > 0 {
+                available[k] = n - 1
+                continue
+            }
+            let contact: Contact
+            if let match = contacts.first(where: {
+                $0.displayName == peer || $0.remarkName == peer
+                    || $0.peerNickname == peer || $0.nickname == peer
+                    || $0.allAddresses.contains(peer) || $0.resolvedAddress == peer
+            }) {
+                contact = match
+            } else {
+                let looksLikeAddress = peer.contains(".")
+                    && peer.allSatisfy { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }
+                let address = looksLikeAddress ? peer : "history:\(peer)"
+                suppressedAddresses.remove(address)
+                contact = Contact(address: address, nickname: peer,
+                                  remarkName: looksLikeAddress ? nil : peer,
+                                  isManual: true)
+                contacts.append(contact)
+                placeholders += 1
+                log("聊天记录导入：未匹配到联系人「\(peer)」，已建占位联系人，左滑编辑改成真实 IP/域名后记录跟随")
+            }
+            messages.append(ChatMessage(contactAddress: contact.address, text: body,
+                                        isOutgoing: outgoing, date: date,
+                                        delivered: true,
+                                        sendState: outgoing ? .sentUnconfirmed : nil))
+            importedBlocks.append(block)
+            added += 1
+        }
+        if added > 0 {
+            messages.sort { $0.date < $1.date }
+            contacts.sort { $0.displayName < $1.displayName }
+            external.noteImported(blocks: importedBlocks, fileName: "feiqiu-chat-records.txt")
+            log("聊天记录导入：从外部文件夹合并恢复 \(added) 条（占位联系人 \(placeholders) 个），本地共 \(messages.count) 条")
+            persist()
+            external.syncChatNow(messages: messages, contacts: contacts)
+        }
+        return true
     }
 
     /// Announce ourselves (BR_ENTRY) to every contact so peers list
@@ -350,7 +472,7 @@ final class ContactStore: ObservableObject {
     private func announceOnline() {
         guard !contacts.isEmpty else { return }
         probeStep += 1
-        for contact in contacts {
+        for contact in contacts where !contact.address.hasPrefix("history:") {
           for rawAddr in contact.allAddresses {
             let address = resolved(rawAddr, of: contact)
             if contact.isOnline {
