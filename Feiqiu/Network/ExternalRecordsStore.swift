@@ -56,14 +56,14 @@ final class ExternalRecordsStore: ObservableObject {
         if let data = try? url.bookmarkData() {
             UserDefaults.standard.set(data, forKey: Self.bookmarkKey)
         }
-        onLog?("记录保存文件夹已设为「\(url.lastPathComponent)」，聊天与密码记录将自动同步到此，删除飞秋不会删除记录")
+        onLog?("记录保存文件夹已设为「\(url.lastPathComponent)」，聊天、密码与剪贴板记录将自动同步到此，删除飞秋不会删除记录")
     }
 
     // MARK: - Overwrite-protected write
 
     /// Record blocks in a records file: a "[yyyy-MM-dd HH:mm:ss] ..."
     /// line plus any continuation lines (multi-line message bodies).
-    private static func recordBlocks(in text: String) -> [String] {
+    static func recordBlocks(in text: String) -> [String] {
         var blocks: [String] = []
         for line in text.components(separatedBy: "\n") {
             if isRecordLine(line) {
@@ -237,6 +237,31 @@ final class ExternalRecordsStore: ObservableObject {
             onLog?("密码生成记录已同步到「\(folderName ?? "")」/feiqiu-password-records.txt（本地 \(records.count) 条\(extra)）")
         }
     }
+    func syncClipboardRecords(_ records: [ClipboardRecord]) {
+        guard hasFolder else { return }
+        let blocks = records.sorted(by: { $0.editedDate < $1.editedDate })
+            .map { ClipboardRecord.block(for: $0) }
+        if let kept = writeProtected(
+            header: "飞秋剪贴板记录（自动同步，删除飞秋不影响本文件）",
+            localBlocks: blocks, fileName: "feiqiu-clipboard-records.txt", label: "剪贴板记录") {
+            let extra = kept > 0 ? "，含外部合并保留 \(kept) 条" : ""
+            onLog?("剪贴板记录已同步到「\(folderName ?? "")」/feiqiu-clipboard-records.txt（本地 \(records.count) 条\(extra)）")
+        }
+    }
+
+    /// External clipboard blocks for import after a reinstall.
+    /// nil = no folder, or the file exists but cannot be read
+    /// (import and sync must then not overwrite it); [] = no file yet.
+    func readClipboardExternalBlocks() -> [String]? {
+        guard let folderURL else { return nil }
+        let target = folderURL.appendingPathComponent("feiqiu-clipboard-records.txt")
+        guard FileManager.default.fileExists(atPath: target.path) else { return [] }
+        guard let text = try? String(contentsOf: target, encoding: .utf8) else {
+            onLog?("剪贴板导入已拒绝：外部文件 feiqiu-clipboard-records.txt 存在但读不出来，为防覆盖丢失未导入未写入")
+            return nil
+        }
+        return Self.recordBlocks(in: text)
+    }
 }
 
 struct PasswordRecord: Identifiable, Codable {
@@ -271,5 +296,115 @@ final class PasswordHistory: ObservableObject {
             UserDefaults.standard.set(data, forKey: Self.key)
         }
         ExternalRecordsStore.shared.syncPasswordRecords(records)
+    }
+}
+
+
+/// One saved clipboard text entry. `editedDate` is shown in the
+/// list and is the timestamp written to the external records file.
+struct ClipboardRecord: Identifiable, Codable {
+    var id = UUID()
+    var content: String
+    var editedDate = Date()
+
+    private static var dateFormatter: DateFormatter {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return fmt
+    }
+
+    /// External-file block: "[yyyy-MM-dd HH:mm:ss] first line",
+    /// continuation lines indented by two spaces so blank lines
+    /// and record-looking lines inside the content survive a
+    /// round trip through ExternalRecordsStore.recordBlocks.
+    static func block(for record: ClipboardRecord) -> String {
+        let lines = record.content.components(separatedBy: "\n")
+        var out = "[\(dateFormatter.string(from: record.editedDate))] \(lines.first ?? "")"
+        for line in lines.dropFirst() { out += "\n  " + line }
+        return out
+    }
+
+    static func parse(block: String) -> ClipboardRecord? {
+        guard block.count > 21 else { return nil }
+        let dateText = String(block.dropFirst().prefix(19))
+        guard let date = dateFormatter.date(from: dateText) else { return nil }
+        var rest = String(block.dropFirst(21))
+        if rest.hasPrefix(" ") { rest.removeFirst() }
+        let lines = rest.components(separatedBy: "\n").enumerated().map { index, line in
+            index > 0 && line.hasPrefix("  ") ? String(line.dropFirst(2)) : line
+        }
+        return ClipboardRecord(content: lines.joined(separator: "\n"), editedDate: date)
+    }
+
+    /// Identity for import dedupe: the external file only carries
+    /// second-precision dates, so compare at that precision.
+    var importKey: String {
+        Self.dateFormatter.string(from: editedDate) + "\u{1}" + content
+    }
+}
+
+/// Clipboard history cache (also mirrored to the external folder,
+/// so deleting Feiqiu keeps feiqiu-clipboard-records.txt and a
+/// reinstall can import it back). Logs carry counts/lengths only,
+/// never clipboard content.
+@MainActor
+final class ClipboardHistory: ObservableObject {
+    static let shared = ClipboardHistory()
+    @Published var records: [ClipboardRecord] = []
+    private static let key = "clipboardRecords"
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: Self.key),
+           let saved = try? JSONDecoder().decode([ClipboardRecord].self, from: data) {
+            records = saved
+        }
+    }
+    private func persistAndSync() {
+        if let data = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(data, forKey: Self.key)
+        }
+        ExternalRecordsStore.shared.syncClipboardRecords(records)
+    }
+    func add(content: String) {
+        records.append(ClipboardRecord(content: content))
+        persistAndSync()
+        ExternalRecordsStore.shared.onLog?("剪贴板工具：新增 1 条（\(content.count) 字），共 \(records.count) 条")
+    }
+    func update(_ record: ClipboardRecord, content: String) {
+        guard let i = records.firstIndex(where: { $0.id == record.id }),
+              records[i].content != content else { return }
+        records[i].content = content
+        records[i].editedDate = Date()
+        persistAndSync()
+        ExternalRecordsStore.shared.onLog?("剪贴板工具：编辑 1 条（\(content.count) 字），共 \(records.count) 条")
+    }
+    func delete(_ record: ClipboardRecord) {
+        records.removeAll { $0.id == record.id }
+        persistAndSync()
+        ExternalRecordsStore.shared.onLog?("剪贴板工具：删除 1 条，共 \(records.count) 条")
+    }
+    /// Merge entries found in the external folder but missing
+    /// locally (reinstall / folder switch). Multiset merge, so
+    /// duplicate entries keep their multiplicity and nothing
+    /// local is ever dropped. Unreadable external file: no import,
+    /// and the protected sync refuses to overwrite it.
+    func importExternal() {
+        guard let blocks = ExternalRecordsStore.shared.readClipboardExternalBlocks() else { return }
+        var available: [String: Int] = [:]
+        for r in records { available[r.importKey, default: 0] += 1 }
+        var added = 0
+        for block in blocks {
+            guard let parsed = ClipboardRecord.parse(block: block) else { continue }
+            if let n = available[parsed.importKey], n > 0 {
+                available[parsed.importKey] = n - 1
+            } else {
+                records.append(parsed)
+                added += 1
+            }
+        }
+        if added > 0 {
+            records.sort { $0.editedDate < $1.editedDate }
+            ExternalRecordsStore.shared.onLog?("剪贴板导入：从外部文件夹合并恢复 \(added) 条，本地共 \(records.count) 条")
+            persistAndSync()
+        }
     }
 }

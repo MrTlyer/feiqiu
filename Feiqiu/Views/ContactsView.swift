@@ -10,6 +10,7 @@ struct ContactsView: View {
     @State private var showingWOL = false
     @State private var showingPassword = false
     @State private var showingSearch = false
+    @State private var showingClipboard = false
     @State private var editingContact: Contact?
     @State private var localIPs: (lan: String?, ts: String?) = UDPService.localAddresses()
 
@@ -91,6 +92,9 @@ struct ContactsView: View {
                     Button { showingSearch = true } label: {
                         Image(systemName: "magnifyingglass")
                     }
+                    Button { showingClipboard = true } label: {
+                        Image(systemName: "doc.on.clipboard")
+                    }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button { localIPs = UDPService.localAddresses(); store.scan() } label: {
@@ -117,6 +121,7 @@ struct ContactsView: View {
             .sheet(isPresented: $showingWOL) { WOLView() }
             .sheet(isPresented: $showingPassword) { PasswordGeneratorView() }
             .sheet(isPresented: $showingSearch) { SearchFavoritesView() }
+            .sheet(isPresented: $showingClipboard) { ClipboardView() }
             .sheet(item: $editingContact) { contact in
                 EditContactView(contact: contact)
             }
@@ -244,10 +249,10 @@ struct SettingsView: View {
                 }
                 Section("记录保存文件夹（删飞秋不删记录）") {
                     if let name = external.folderName {
-                        Text("当前：\(name)（feiqiu-chat-records.txt / feiqiu-password-records.txt 自动同步）")
+                        Text("当前：\(name)（feiqiu-chat-records.txt / feiqiu-password-records.txt / feiqiu-clipboard-records.txt 自动同步）")
                             .font(.footnote).foregroundStyle(.secondary)
                     } else {
-                        Text("未选择。选「文件」App 的下载文件夹后，聊天记录与密码生成记录自动同步到那里，删除飞秋不会删除。")
+                        Text("未选择。选「文件」App 的下载文件夹后，聊天记录、密码生成记录与剪贴板内容自动同步到那里，删除飞秋不会删除；重装后选同一文件夹，剪贴板内容自动导入。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     Button(external.folderName == nil ? "选择文件夹（如下载）" : "更换文件夹") {
@@ -257,6 +262,8 @@ struct SettingsView: View {
                         Button("立即同步一次") {
                             external.syncChatNow(messages: store.messages, contacts: store.contacts)
                             external.syncPasswordRecords(PasswordHistory.shared.records)
+                            ClipboardHistory.shared.importExternal()
+                            external.syncClipboardRecords(ClipboardHistory.shared.records)
                         }
                     }
                 }
@@ -272,6 +279,8 @@ struct SettingsView: View {
                     external.setFolder(url)
                     external.syncChatNow(messages: store.messages, contacts: store.contacts)
                     external.syncPasswordRecords(PasswordHistory.shared.records)
+                    ClipboardHistory.shared.importExternal()
+                    external.syncClipboardRecords(ClipboardHistory.shared.records)
                 }
             }
             .fileExporter(isPresented: $showingExporter,
