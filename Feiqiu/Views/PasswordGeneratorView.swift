@@ -2,6 +2,9 @@ import SwiftUI
 import UIKit
 
 struct PasswordGeneratorView: View {
+    /// Set when opened from a password search result: that record
+    /// is scrolled to and highlighted in the history list.
+    var highlightRecordID: UUID? = nil
     @EnvironmentObject private var store: ContactStore
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var history = PasswordHistory.shared
@@ -18,6 +21,7 @@ struct PasswordGeneratorView: View {
 
     var body: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             Form {
                 Section {
                     Toggle("数字", isOn: $useDigits)
@@ -72,6 +76,9 @@ struct PasswordGeneratorView: View {
                                     copiedHint = "已复制"
                                 } label: { Image(systemName: "doc.on.doc") }
                             }
+                            .id(record.id)
+                            .listRowBackground(record.id == highlightRecordID
+                                ? Color.yellow.opacity(0.35) : nil)
                             .swipeActions {
                                 Button(role: .destructive) { history.delete(record) } label: {
                                     Label("删除", systemImage: "trash")
@@ -81,7 +88,19 @@ struct PasswordGeneratorView: View {
                     }
                 }
             }
-            .onAppear { history.importExternal() }
+            .onAppear {
+                history.importExternal()
+                if let highlightRecordID {
+                    // Let the form lay out, then bring the searched
+                    // record into view.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        withAnimation {
+                            proxy.scrollTo(highlightRecordID, anchor: .center)
+                        }
+                    }
+                }
+            }
+            }
             .navigationTitle("密码生成器")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
